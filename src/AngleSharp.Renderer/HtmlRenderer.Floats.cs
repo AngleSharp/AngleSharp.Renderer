@@ -1,3 +1,6 @@
+using AngleSharp.Css.RenderTree;
+using AngleSharp.Dom;
+
 namespace AngleSharp.Renderer;
 
 /// <summary>
@@ -48,6 +51,28 @@ public sealed partial class HtmlRenderer
             }
 
             return (left, Math.Max(left, right));
+        }
+
+        /// <summary>
+        /// The room at <paramref name="top"/> for a box that avoids floats as a whole: the span its
+        /// margin box is laid out in, and the most its border box can take up there (infinite
+        /// without floats beside it, as a box too wide for its container overflows it anywhere).
+        /// Only the border box has to stay clear of the floats, its margins may overlap them.
+        /// </summary>
+        public (float X, float Width, float BorderBoxSpace) GetSpaceBeside(float top, float height, float containerLeft, float containerRight, float marginLeft, float marginRight)
+        {
+            var (left, right) = GetBand(top, height, containerLeft, containerRight);
+            var isNarrowedLeft = left > containerLeft;
+            var isNarrowedRight = right < containerRight;
+
+            if (!isNarrowedLeft && !isNarrowedRight)
+            {
+                return (containerLeft, containerRight - containerLeft, float.PositiveInfinity);
+            }
+
+            var start = isNarrowedLeft ? Math.Max(left - marginLeft, containerLeft) : containerLeft;
+            var end = isNarrowedRight ? Math.Min(right + marginRight, containerRight) : containerRight;
+            return (start, end - start, Math.Max(0f, right - start - marginLeft));
         }
 
         /// <summary>
@@ -155,6 +180,58 @@ public sealed partial class HtmlRenderer
 
         public void Add(float left, float top, float right, float bottom, bool isLeft) =>
             _floats.Add(new PlacedFloat(left, top, right, bottom, isLeft));
+    }
+
+    /// <summary>
+    /// The least border-box width an in-flow box needs beside floats: its own width when it has
+    /// one, else only what cannot shrink, as an auto width takes the space the floats leave.
+    /// </summary>
+    private static float ResolveWidthNeededBesideFloats(
+        ElementRenderNode node,
+        Dictionary<string, string> styleMap,
+        BoxStyle box,
+        float containingWidth,
+        float containingHeight,
+        RenderTextStyle textStyle,
+        LayoutContext context)
+    {
+        var horizontalExtras = box.BorderWidth.Left + box.BorderWidth.Right +
+            ParseLength(styleMap, "padding-left", containingWidth, box.Padding.Left, allowAuto: false) +
+            ParseLength(styleMap, "padding-right", containingWidth, box.Padding.Right, allowAuto: false);
+        var width = ResolveAuthoredDimension(styleMap, "width", containingWidth, float.NaN, horizontalExtras);
+
+        if (float.IsNaN(width))
+        {
+            var verticalExtras = box.BorderWidth.Top + box.BorderWidth.Bottom +
+                ParseLength(styleMap, "padding-top", containingWidth, box.Padding.Top, allowAuto: false) +
+                ParseLength(styleMap, "padding-bottom", containingWidth, box.Padding.Bottom, allowAuto: false);
+            var height = ResolveAuthoredDimension(styleMap, "height", containingHeight, float.NaN, verticalExtras);
+
+            if (!float.IsNaN(height))
+            {
+                width = ResolveAspectRatioContentWidth(styleMap, height, horizontalExtras, verticalExtras);
+            }
+        }
+
+        if (float.IsNaN(width))
+        {
+            var isReplaced = IsReplacedElement(node.Ref);
+            var keyword = isReplaced ? null : GetContentSizeKeyword(styleMap, "width");
+
+            if (keyword is not null || (node.Ref is not IPseudoElement && string.Equals(node.Ref.LocalName, "button", StringComparison.OrdinalIgnoreCase)))
+            {
+                var contentWidths = ComputeContentIntrinsicWidths(node, textStyle, containingWidth, context);
+                width = keyword == "max-content" ? contentWidths.Max : contentWidths.Min;
+            }
+            else
+            {
+                width = isReplaced && !HasRatioOnly(node.Ref) && TryResolveReplacedContentWidth(node, styleMap, containingWidth, out var replacedWidth)
+                    ? replacedWidth
+                    : 0f;
+            }
+        }
+
+        return ClampToMinMaxWidth(styleMap, width, containingWidth, horizontalExtras) + horizontalExtras;
     }
 
     /// <summary>

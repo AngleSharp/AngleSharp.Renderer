@@ -1525,7 +1525,8 @@ public sealed partial class HtmlRenderer
         }
 
         // An ordinary block spans the floats beside it (only its lines avoid them); an in-flow box
-        // with a formatting context of its own sits next to them as a whole.
+        // with a formatting context of its own sits next to them as a whole, in the available
+        // width, or below them when it does not fit. Its percentages refer to the containing block.
         var flowContainingX = containingX;
         var flowContainingWidth = containingWidth;
 
@@ -1537,17 +1538,39 @@ public sealed partial class HtmlRenderer
                 : float.IsNaN(positionedContainingWidth) ? containingWidth : positionedContainingWidth;
         }
 
+        var availableWidth = flowContainingWidth;
+        var box = ResolveBoxStyle(styleMap, element);
+
         if (establishesContext && !isFloat && !isOutOfFlow && !isAtomicInline && !isFlexItem)
         {
-            var (bandLeft, bandRight) = floats.GetBand(cursorY, currentTextStyle.FontSize * currentTextStyle.LineHeightMultiplier, containingX, containingX + containingWidth);
-            flowContainingX = bandLeft;
-            flowContainingWidth = Math.Max(0f, bandRight - bandLeft);
+            var lineHeight = currentTextStyle.FontSize * currentTextStyle.LineHeightMultiplier;
+            var ownMarginTop = ParseLength(styleMap, "margin-top", containingWidth, box.Margin.Top, allowAuto: false);
+            var ownMarginLeft = ZeroIfNaN(ParseLength(styleMap, "margin-left", containingWidth, box.Margin.Left, allowAuto: true));
+            var ownMarginRight = ZeroIfNaN(ParseLength(styleMap, "margin-right", containingWidth, box.Margin.Right, allowAuto: true));
+            var flowTop = cursorY + previousBlockMarginBottom.Append(suppressNextBlockTopMargin ? 0f : ownMarginTop).Value;
+            var space = floats.GetSpaceBeside(flowTop, lineHeight, containingX, containingX + containingWidth, ownMarginLeft, ownMarginRight);
+
+            if (!float.IsPositiveInfinity(space.BorderBoxSpace))
+            {
+                var neededWidth = ResolveWidthNeededBesideFloats(node, styleMap, box, containingWidth, containingHeight, currentTextStyle, context);
+
+                while (neededWidth > space.BorderBoxSpace + 0.01f && floats.NextBottomBelow(flowTop) is var nextTop && !float.IsNaN(nextTop))
+                {
+                    flowTop = nextTop;
+                    space = floats.GetSpaceBeside(flowTop, lineHeight, containingX, containingX + containingWidth, ownMarginLeft, ownMarginRight);
+                }
+
+                // moving below a float works like clearing it
+                ApplyClearance(flowTop, ownMarginTop, isSelfCollapsing: false, ref cursorY, ref previousBlockMarginBottom, ref suppressNextBlockTopMargin);
+            }
+
+            flowContainingX = space.X;
+            availableWidth = space.Width;
         }
 
         // a flex or grid item is given its own size as the containing width, but its percentages
         // of margins, paddings and offsets refer to the container (or its grid area)
         var percentageWidth = isFlexItem && !float.IsNaN(percentageBasisWidth) ? percentageBasisWidth : flowContainingWidth;
-        var box = ResolveBoxStyle(styleMap, element);
         var marginTop = ParseLength(styleMap, "margin-top", percentageWidth, box.Margin.Top, allowAuto: false);
         var marginBottom = ParseLength(styleMap, "margin-bottom", percentageWidth, box.Margin.Bottom, allowAuto: false);
         var marginLeft = ParseLength(styleMap, "margin-left", percentageWidth, box.Margin.Left, allowAuto: true);
@@ -1720,7 +1743,7 @@ public sealed partial class HtmlRenderer
             if (GetContentSizeKeyword(styleMap, "width") is { } widthKeyword && !IsReplacedElement(element))
             {
                 var contentWidths = ComputeContentIntrinsicWidths(node, currentTextStyle, flowContainingWidth, context);
-                var fitAvailable = flowContainingWidth - ZeroIfNaN(marginLeft) - ZeroIfNaN(marginRight) - horizontalBorderAndPadding;
+                var fitAvailable = availableWidth - ZeroIfNaN(marginLeft) - ZeroIfNaN(marginRight) - horizontalBorderAndPadding;
                 specifiedContentWidth = widthKeyword switch
                 {
                     "min-content" => contentWidths.Min,
@@ -1752,7 +1775,7 @@ public sealed partial class HtmlRenderer
             else if (element is not IPseudoElement && string.Equals(element.LocalName, "button", StringComparison.OrdinalIgnoreCase))
             {
                 // a button is as wide as its content (fit-content), also when it is block-level (HTML 15.5.2)
-                var fitContentWidth = ResolveShrinkToFitBorderBoxWidth(node, flowContainingWidth, inheritedTextStyle, context, out _, out _);
+                var fitContentWidth = ResolveShrinkToFitBorderBoxWidth(node, availableWidth, inheritedTextStyle, context, out _, out _);
                 specifiedContentWidth = Math.Max(0f, fitContentWidth - horizontalBorderAndPadding);
             }
         }
@@ -1761,7 +1784,7 @@ public sealed partial class HtmlRenderer
         var authoredMarginRight = marginRight;
 
         ResolveHorizontalMetrics(
-            flowContainingWidth,
+            availableWidth,
             specifiedContentWidth,
             borderLeft,
             borderRight,
@@ -1781,7 +1804,7 @@ public sealed partial class HtmlRenderer
                 marginLeft = authoredMarginLeft;
                 marginRight = authoredMarginRight;
                 ResolveHorizontalMetrics(
-                    flowContainingWidth,
+                    availableWidth,
                     clampedContentWidth,
                     borderLeft,
                     borderRight,
@@ -1810,7 +1833,7 @@ public sealed partial class HtmlRenderer
         // `-webkit-center` and its kin of the parent move a block whose margins leave space over
         if (inheritedTextStyle.BlockAlignShare > 0f && !isFloat && !isOutOfFlow && !isAtomicInline && !isFlexItem && !float.IsNaN(authoredMarginLeft) && !float.IsNaN(authoredMarginRight))
         {
-            var leftOver = flowContainingWidth - marginLeft - borderLeft - paddingLeft - contentWidth - paddingRight - borderRight - authoredMarginRight;
+            var leftOver = availableWidth - marginLeft - borderLeft - paddingLeft - contentWidth - paddingRight - borderRight - authoredMarginRight;
             flowBorderBoxX += Math.Max(0f, leftOver) * inheritedTextStyle.BlockAlignShare;
         }
 

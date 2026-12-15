@@ -2,6 +2,11 @@
 
 Released on tbd.
 
+- Fixed a table that does not fit beside a float being placed there anyway, sticking out of its container, instead of below the float (#69)
+- Fixed the same for other boxes with a formatting context of their own
+- Fixed percentages of such boxes and tables referring to the space a float leaves over instead of to the containing block
+- Fixed the margins of such boxes and tables being added to the float beside them instead of overlapping it
+
 # 0.13.0
 
 Released on Tuesday, November 24 2026.

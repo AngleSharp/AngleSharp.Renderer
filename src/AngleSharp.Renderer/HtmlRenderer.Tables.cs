@@ -997,17 +997,11 @@ public sealed partial class HtmlRenderer
             ApplyClearance(clearance, ParseLength(styleMap, "margin-top", containingWidth, 0f, allowAuto: false), isSelfCollapsing: false, ref cursorY, ref previousBlockMarginBottom, ref suppressNextBlockTopMargin);
         }
 
-        // A table establishes a block formatting context, so it sits beside floats as a whole;
-        // a float is placed by its side of the containing block once its width is known.
-        var (flowLeft, flowRight) = isFloat
-            ? (containingX, containingX + containingWidth)
-            : floats.GetBand(cursorY, textStyle.FontSize * textStyle.LineHeightMultiplier, containingX, containingX + containingWidth);
-        var flowWidth = Math.Max(0f, flowRight - flowLeft);
         var box = ResolveBoxStyle(styleMap, tableNode.Ref);
-        var marginTop = ParseLength(styleMap, "margin-top", flowWidth, box.Margin.Top, allowAuto: false);
-        var marginBottom = ParseLength(styleMap, "margin-bottom", flowWidth, box.Margin.Bottom, allowAuto: false);
-        var marginLeft = ParseLength(styleMap, "margin-left", flowWidth, box.Margin.Left, allowAuto: true);
-        var marginRight = ParseLength(styleMap, "margin-right", flowWidth, box.Margin.Right, allowAuto: true);
+        var marginTop = ParseLength(styleMap, "margin-top", containingWidth, box.Margin.Top, allowAuto: false);
+        var marginBottom = ParseLength(styleMap, "margin-bottom", containingWidth, box.Margin.Bottom, allowAuto: false);
+        var marginLeft = ParseLength(styleMap, "margin-left", containingWidth, box.Margin.Left, allowAuto: true);
+        var marginRight = ParseLength(styleMap, "margin-right", containingWidth, box.Margin.Right, allowAuto: true);
         var usedMarginTop = marginTop;
         var usedMarginBottom = marginBottom;
 
@@ -1018,18 +1012,12 @@ public sealed partial class HtmlRenderer
             marginRight = float.IsNaN(marginRight) ? 0f : marginRight;
         }
 
-        if (suppressNextBlockTopMargin && !isFloat)
-        {
-            marginTop = 0f;
-            suppressNextBlockTopMargin = false;
-        }
-
         var border = box.BorderWidth;
         var padding = new EdgeSizes(
-            ParseLength(styleMap, "padding-top", flowWidth, box.Padding.Top, allowAuto: false),
-            ParseLength(styleMap, "padding-right", flowWidth, box.Padding.Right, allowAuto: false),
-            ParseLength(styleMap, "padding-bottom", flowWidth, box.Padding.Bottom, allowAuto: false),
-            ParseLength(styleMap, "padding-left", flowWidth, box.Padding.Left, allowAuto: false));
+            ParseLength(styleMap, "padding-top", containingWidth, box.Padding.Top, allowAuto: false),
+            ParseLength(styleMap, "padding-right", containingWidth, box.Padding.Right, allowAuto: false),
+            ParseLength(styleMap, "padding-bottom", containingWidth, box.Padding.Bottom, allowAuto: false),
+            ParseLength(styleMap, "padding-left", containingWidth, box.Padding.Left, allowAuto: false));
         var (horizontalSpacing, verticalSpacing) = structure.CollapseBorders ? (0f, 0f) : ParseBorderSpacing(styleMap);
         var columnCount = structure.ColumnCount;
         var rowCount = structure.Rows.Count;
@@ -1047,64 +1035,114 @@ public sealed partial class HtmlRenderer
         var horizontalExtras = border.Left + border.Right + padding.Left + padding.Right;
         var verticalExtras = border.Top + border.Bottom + padding.Top + padding.Bottom;
         var knownMargins = (float.IsNaN(marginLeft) ? 0f : marginLeft) + (float.IsNaN(marginRight) ? 0f : marginRight);
-        var available = Math.Max(0f, flowWidth - knownMargins - horizontalExtras);
 
-        var (columnMin, columnMax) = ComputeTableColumnWidths(structure, textStyle, available, horizontalSpacing, context);
-        var minContentWidth = columnMin.Sum() + horizontalSpacingTotal;
-        var maxContentWidth = columnMax.Sum() + horizontalSpacingTotal;
-
-        foreach (var caption in structure.TopCaptions.Concat(structure.BottomCaptions))
-        {
-            minContentWidth = Math.Max(minContentWidth, ComputeOuterIntrinsicWidths(caption, textStyle, available, context).Min);
-        }
-
-        var authoredWidth = !float.IsNaN(forcedBorderBoxWidth)
-            ? forcedBorderBoxWidth - horizontalExtras
-            : ResolveAuthoredDimension(styleMap, "width", flowWidth, float.NaN, horizontalExtras);
-
-        // An auto-width table is shrink-to-fit.
-        var contentWidth = float.IsNaN(authoredWidth)
-            ? Math.Min(Math.Max(minContentWidth, available), maxContentWidth)
-            : authoredWidth;
-
-        if (float.IsNaN(forcedBorderBoxWidth))
-        {
-            contentWidth = ClampToMinMaxWidth(styleMap, contentWidth, flowWidth, horizontalExtras);
-        }
-
+        // A table establishes a block formatting context, so it sits beside floats as a whole, or
+        // below them when it does not fit there (CSS 2.1 §9.5). Only an auto width adapts to the
+        // space beside them: percentages refer to the containing block. A float is placed by its
+        // side of the containing block once its width is known.
+        var flowLeft = containingX;
+        var flowWidth = containingWidth;
+        var borderBoxSpace = float.PositiveInfinity;
+        var flowTop = cursorY + previousBlockMarginBottom.Append(suppressNextBlockTopMargin ? 0f : marginTop).Value;
+        var lineHeight = textStyle.FontSize * textStyle.LineHeightMultiplier;
         float[] columnWidths;
+        float contentWidth;
+        float borderBoxWidth;
 
-        if (!float.IsNaN(authoredWidth) && styleMap.TryGetValue("table-layout", out var tableLayout) &&
-            string.Equals(tableLayout.Trim(), "fixed", StringComparison.OrdinalIgnoreCase))
+        while (true)
         {
-            columnWidths = ResolveFixedColumnWidths(structure, Math.Max(0f, contentWidth - horizontalSpacingTotal), available, horizontalSpacing, context);
-        }
-        else
-        {
-            // A table is never narrower than its content needs.
-            contentWidth = Math.Max(contentWidth, minContentWidth);
-            columnWidths = DistributeColumnWidths(columnMin, columnMax, Math.Max(0f, contentWidth - horizontalSpacingTotal), ResolveAuthoredColumns(structure, available, context));
-        }
-
-        contentWidth = Math.Max(contentWidth, columnWidths.Sum() + horizontalSpacingTotal);
-
-        if (visibleColumnCount < columnCount)
-        {
-            var removedWidth = (columnCount - visibleColumnCount) * horizontalSpacing + (visibleColumnCount == 0 ? horizontalSpacing : 0f);
-
-            for (var column = 0; column < columnCount; column++)
+            if (!isFloat)
             {
-                if (collapsedColumns[column])
-                {
-                    removedWidth += columnWidths[column];
-                    columnWidths[column] = 0f;
-                }
+                (flowLeft, flowWidth, borderBoxSpace) = floats.GetSpaceBeside(flowTop, lineHeight, containingX, containingX + containingWidth, ZeroIfNaN(marginLeft), ZeroIfNaN(marginRight));
             }
 
-            contentWidth = Math.Max(0f, contentWidth - removedWidth);
+            var available = Math.Max(0f, flowWidth - knownMargins - horizontalExtras);
+
+            var (columnMin, columnMax) = ComputeTableColumnWidths(structure, textStyle, available, horizontalSpacing, context);
+            var minContentWidth = columnMin.Sum() + horizontalSpacingTotal;
+            var maxContentWidth = columnMax.Sum() + horizontalSpacingTotal;
+
+            foreach (var caption in structure.TopCaptions.Concat(structure.BottomCaptions))
+            {
+                minContentWidth = Math.Max(minContentWidth, ComputeOuterIntrinsicWidths(caption, textStyle, available, context).Min);
+            }
+
+            var authoredWidth = !float.IsNaN(forcedBorderBoxWidth)
+                ? forcedBorderBoxWidth - horizontalExtras
+                : ResolveAuthoredDimension(styleMap, "width", containingWidth, float.NaN, horizontalExtras);
+
+            // An auto-width table is shrink-to-fit.
+            contentWidth = float.IsNaN(authoredWidth)
+                ? Math.Min(Math.Max(minContentWidth, available), maxContentWidth)
+                : authoredWidth;
+
+            if (float.IsNaN(forcedBorderBoxWidth))
+            {
+                contentWidth = ClampToMinMaxWidth(styleMap, contentWidth, containingWidth, horizontalExtras);
+            }
+
+            if (!float.IsNaN(authoredWidth) && styleMap.TryGetValue("table-layout", out var tableLayout) &&
+                string.Equals(tableLayout.Trim(), "fixed", StringComparison.OrdinalIgnoreCase))
+            {
+                columnWidths = ResolveFixedColumnWidths(structure, Math.Max(0f, contentWidth - horizontalSpacingTotal), available, horizontalSpacing, context);
+            }
+            else
+            {
+                // A table is never narrower than its content needs.
+                contentWidth = Math.Max(contentWidth, minContentWidth);
+                columnWidths = DistributeColumnWidths(columnMin, columnMax, Math.Max(0f, contentWidth - horizontalSpacingTotal), ResolveAuthoredColumns(structure, available, context));
+            }
+
+            contentWidth = Math.Max(contentWidth, columnWidths.Sum() + horizontalSpacingTotal);
+
+            if (visibleColumnCount < columnCount)
+            {
+                var removedWidth = (columnCount - visibleColumnCount) * horizontalSpacing + (visibleColumnCount == 0 ? horizontalSpacing : 0f);
+
+                for (var column = 0; column < columnCount; column++)
+                {
+                    if (collapsedColumns[column])
+                    {
+                        removedWidth += columnWidths[column];
+                        columnWidths[column] = 0f;
+                    }
+                }
+
+                contentWidth = Math.Max(0f, contentWidth - removedWidth);
+            }
+
+            borderBoxWidth = contentWidth + horizontalExtras;
+
+            // where floats leave nothing over, a table would fit by collapsing to nothing
+            var isSqueezedOut = borderBoxSpace <= 0.01f && maxContentWidth > 0f;
+
+            if (!isSqueezedOut && borderBoxWidth <= borderBoxSpace + 0.01f)
+            {
+                break;
+            }
+
+            var nextTop = floats.NextBottomBelow(flowTop);
+
+            if (float.IsNaN(nextTop))
+            {
+                break;
+            }
+
+            flowTop = nextTop;
         }
 
-        var borderBoxWidth = contentWidth + horizontalExtras;
+        if (!isFloat)
+        {
+            // moving below a float works like clearing it
+            ApplyClearance(flowTop, marginTop, isSelfCollapsing: false, ref cursorY, ref previousBlockMarginBottom, ref suppressNextBlockTopMargin);
+
+            if (suppressNextBlockTopMargin)
+            {
+                marginTop = 0f;
+                suppressNextBlockTopMargin = false;
+            }
+        }
+
         var borderBoxX = float.IsNaN(marginLeft) && float.IsNaN(marginRight)
             ? flowLeft + Math.Max(0f, (flowWidth - borderBoxWidth) / 2f)
             : float.IsNaN(marginLeft)
@@ -1130,7 +1168,7 @@ public sealed partial class HtmlRenderer
         if (isFloat)
         {
             // like any float: as high as it can at its side, its margins never collapse
-            var (floatX, floatY) = floats.Place(marginLeft + borderBoxWidth + marginRight, floatTop, GetFloat(styleMap) == "left", flowLeft, flowRight);
+            var (floatX, floatY) = floats.Place(marginLeft + borderBoxWidth + marginRight, floatTop, GetFloat(styleMap) == "left", containingX, containingX + containingWidth);
             borderBoxX = floatX + marginLeft;
             captionCursorY = floatY + marginTop;
         }
