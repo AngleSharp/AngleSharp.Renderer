@@ -2394,9 +2394,24 @@ public sealed partial class HtmlRenderer
             context.LineClampScopes.Pop();
         }
 
+        var includesLastChildMargin = establishesContext || borderBottom > 0f || paddingBottom > 0f;
+        var autoHeightCursorY = childCursorY;
+
+        if (includesLastChildMargin)
+        {
+            autoHeightCursorY += childPreviousBlockMarginBottom;
+        }
+
+        if (establishesContext && !float.IsNaN(childFloats.Bottom))
+        {
+            autoHeightCursorY = Math.Max(autoHeightCursorY, childFloats.Bottom);
+        }
+
+        var autoContentHeight = Math.Max(0f, autoHeightCursorY - contentY);
+
         // The bottom margin of the last child stays inside of an auto height if it does not
         // collapse with the box's own margin (CSS 2.1 §10.6.3, §10.6.7); negative ones reduce it.
-        if (float.IsNaN(resolvedContentHeight) && (establishesContext || borderBottom > 0f || paddingBottom > 0f))
+        if (float.IsNaN(resolvedContentHeight) && includesLastChildMargin)
         {
             childCursorY += childPreviousBlockMarginBottom;
         }
@@ -2407,7 +2422,6 @@ public sealed partial class HtmlRenderer
             childCursorY = Math.Max(childCursorY, childFloats.Bottom);
         }
 
-        var autoContentHeight = Math.Max(0f, childCursorY - contentY);
         var specifiedContentHeight = resolvedContentHeight;
         s_layoutCapture.Value?.AutoContentHeights.TryAdd(element, autoContentHeight);
         var contentHeight = float.IsNaN(specifiedContentHeight) ? autoContentHeight : specifiedContentHeight;
