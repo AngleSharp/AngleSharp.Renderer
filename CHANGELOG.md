@@ -2,6 +2,7 @@
 
 Released on tbd.
 
+- Improved the performance of PNG encoding, which makes `RenderToPng` about twice as fast
 - Fixed table cells with a height smaller than their content not expanding to fit it (#70)
 - Fixed a table that does not fit beside a float being placed there anyway, sticking out of its container, instead of below the float (#69)
 - Fixed the same for other boxes with a formatting context of their own

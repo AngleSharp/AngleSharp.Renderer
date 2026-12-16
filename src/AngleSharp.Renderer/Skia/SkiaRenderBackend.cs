@@ -39,11 +39,9 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
     public RenderedImage RenderToPng(DisplayList displayList, RenderViewport viewport)
     {
         using var surface = Rasterize(displayList, viewport);
-        using var image = surface.Snapshot();
-        using var data = image.Encode(SKEncodedImageFormat.Png, quality: 100)
-            ?? throw new InvalidOperationException("Unable to encode the rendered image as PNG.");
-
-        return new RenderedImage(data.ToArray(), viewport.Width, viewport.Height, "image/png");
+        using var pixels = surface.PeekPixels()
+            ?? throw new InvalidOperationException("Unable to read the rendered pixels.");
+        return SkiaImageEncoder.EncodePng(pixels);
     }
 
     /// <inheritdoc />

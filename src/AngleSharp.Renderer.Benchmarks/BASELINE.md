@@ -47,6 +47,38 @@ a per-run-deterministic number and does not have this problem.
 
 ## History
 
+### 2026-12-16, PNG encoding (Up filter, zlib level 5, RGB when opaque)
+
+Apple M5 Pro, net10.0, `short` job, `AngleSharp` 1.11.0, `AngleSharp.Css` 1.6.0. These supersede
+the tables above, which predate most of the layout work:
+
+| Method | Before | After | Allocated |
+|---|---:|---:|---:|
+| `BuildDisplayList` (not changed) | 46 ms | 48 ms | 19.6 MB |
+| `RenderToPng` | 284 ms | 147 ms | 21.9 MB |
+
+Layout is no longer the dominant cost of the full pipeline. A probe timing the stages on their own
+(medians, 1280x6000) gave 30-40 ms for layout, 31 ms for rasterizing and 205 ms for encoding with
+Skia's defaults (all row filters, level 6). Encoder settings on the same pixels:
+
+| Filter, level | Time | Size |
+|---|---:|---:|
+| all, 6, RGBA (before) | 204 ms | 1356 KB |
+| all, 6, RGB | 166 ms | 1228 KB |
+| Up, 6, RGB | 119 ms | 1265 KB |
+| **Up, 5, RGB (now)** | **73 ms** | **1312 KB** |
+| Up, 4, RGB | 59 ms | 1378 KB |
+| Up, 3, RGB | 49 ms | 1503 KB |
+
+On the 15 pages in `cases/` (1280x2000) encoding went from 36-43 ms to 12-14 ms, and every file but
+one got smaller (`test06` grew from 99 to 107 KB). Level 3 halves that time again, but its files
+are up to 63% larger than before. The decoded pixels of all 16 pages are identical to before.
+
+Tried on layout and dropped, as none changed its time measurably: presizing the style maps (more
+allocation), reading `flex-*`/`background-*`/... once instead of twice (-2% allocation), and caching
+parsed gradients per pass (-7% allocation). The sampling profiler had put 7-14% on two of them: its samples
+land on GC safepoints, so measure before trusting it.
+
 ### 2026-11-13, flex cutoffs below the viewport, deferred flex minimums, fewer allocations
 
 Same probe as the entry below (Linux, .NET 10, Release, viewport 1280x800), but each result is

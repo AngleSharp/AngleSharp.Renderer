@@ -210,6 +210,27 @@ public sealed class RenderOptionsTests
         Assert.Equal(new SKColor(0, 128, 0), bitmap.GetPixel(150, 150));
     }
 
+    [Theory]
+    [InlineData(false, SKAlphaType.Opaque)]
+    [InlineData(true, SKAlphaType.Unpremul)]
+    public async Task Png_KeepsThePixels_AndAnAlphaChannelOnlyWhenSomethingIsTransparent(bool omitBackground, SKAlphaType alphaType)
+    {
+        var document = await OpenAsync($"""{Reset}<div style="width: 120px; height: 50px; border-radius: 12px; background: linear-gradient(90deg, red, blue); font-family: sans-serif">Hello</div>""");
+        var options = new RenderOptions { OmitBackground = omitBackground };
+
+        var png = document.RenderToImage(options).Data;
+        var pixels = new HtmlRenderer().RenderToPixels(document, options);
+
+        using var codec = SKCodec.Create(new MemoryStream(png));
+        Assert.Equal(alphaType, codec.Info.AlphaType);
+        using var bitmap = SKBitmap.Decode(png, new SKImageInfo(pixels.Width, pixels.Height, SKColorType.Rgba8888, SKAlphaType.Premul));
+        var decoded = bitmap.Bytes;
+        // PNG stores unpremultiplied colors, so translucent pixels may round by a level
+        var tolerance = omitBackground ? 1 : 0;
+        Assert.Equal(pixels.Data.Length, decoded.Length);
+        Assert.All(Enumerable.Range(0, decoded.Length), i => Assert.InRange(decoded[i] - pixels.Data[i], -tolerance, tolerance));
+    }
+
     [Fact]
     public async Task Jpeg_IsOpaqueOnWhite()
     {
