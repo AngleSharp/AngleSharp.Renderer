@@ -114,6 +114,48 @@ public sealed class TableLayoutTests
         Assert.True(below.Y > plain.Y);
     }
 
+    [Theory]
+    [InlineData(true, "height=\"12\"", "", "middle")]
+    [InlineData(true, "", "height:12px;", "baseline")]
+    [InlineData(true, "height=\"12\" rowspan=\"2\"", "", "top")]
+    [InlineData(false, "height=\"12\"", "", "middle")]
+    [InlineData(false, "", "height:12px;", "bottom")]
+    public async Task CellHeight_IsAtLeastItsContentHeight(bool standardsMode, string attributes, string height, string align)
+    {
+        async Task<DisplayList> LayoutCellAsync(string cellAttributes, string cellHeight) =>
+            await LayoutAsync($$"""
+                <table style="border-spacing:0">
+                  <tr><td {{cellAttributes}} style="{{cellHeight}} padding:3px; border:2px solid blue; vertical-align:{{align}}; background-color:#ff0000">First<br>Second<br>Third</td></tr>
+                  <tr></tr>
+                </table>
+                <table style="border-spacing:0"><tr><td style="padding:0; background-color:#00ff00">After</td></tr></table>
+                """, standardsMode);
+
+        var actual = await LayoutCellAsync(attributes, height);
+        var reference = await LayoutCellAsync(attributes.Replace("height=\"12\"", ""), "");
+        var cell = SingleFill(actual, Red).Rect;
+        var after = SingleFill(actual, Green).Rect;
+        var third = SingleText(actual, "Third");
+
+        Assert.Equal(SingleFill(reference, Red).Rect.Height, cell.Height, precision: 2);
+        Assert.True(third.Y < cell.Y + cell.Height);
+        Assert.True(after.Y >= cell.Y + cell.Height);
+    }
+
+    [Theory]
+    [InlineData(true, 110f)]
+    [InlineData(false, 100f)]
+    public async Task CellHeight_LargerThanContentIsPreserved(bool standardsMode, float expectedHeight)
+    {
+        var displayList = await LayoutAsync("""
+            <table style="border-spacing:0"><tr>
+              <td style="height:100px; padding:3px; border:2px solid blue; background-color:#ff0000">Text</td>
+            </tr></table>
+            """, standardsMode);
+
+        Assert.Equal(expectedHeight, SingleFill(displayList, Red).Rect.Height, precision: 2);
+    }
+
     [Fact]
     public async Task BaselineAlignedCells_ShareTheirFirstBaseline()
     {
@@ -567,10 +609,11 @@ public sealed class TableLayoutTests
         Assert.Equal(new RenderRect(0f, 20f, 250f, 10f), SingleFill(displayList, Green).Rect);
     }
 
-    private static async Task<DisplayList> LayoutAsync(string bodyHtml)
+    private static async Task<DisplayList> LayoutAsync(string bodyHtml, bool standardsMode = true)
     {
         var context = BrowsingContext.New(Configuration.Default.WithCss());
-        var document = await context.OpenAsync(request => request.Content($"<!doctype html><html><body style=\"margin:0\">{bodyHtml}</body></html>"));
+        var doctype = standardsMode ? "<!doctype html>" : string.Empty;
+        var document = await context.OpenAsync(request => request.Content($"{doctype}<html><body style=\"margin:0\">{bodyHtml}</body></html>"));
 
         return new HtmlRenderer().BuildDisplayList(document, new DefaultRenderDevice
         {
