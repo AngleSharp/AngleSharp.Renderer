@@ -210,7 +210,7 @@ public sealed partial class HtmlRenderer
     /// </summary>
     private static void RecordPaintLayer(PaintOrder paintOrder, IEnumerable<IRenderNode> children, DisplayList displayList)
     {
-        if (s_layoutCapture.Value is not { Layers: { } layers } || displayList.Commands.Count == 0)
+        if (s_layoutCapture.Value is not { Layers: { } layers } capture || displayList.Commands.Count == 0)
         {
             return;
         }
@@ -219,11 +219,28 @@ public sealed partial class HtmlRenderer
 
         foreach (var child in children)
         {
-            if (child is ElementRenderNode element && !GeneratesBoxes(element))
+            if (child is not ElementRenderNode element)
             {
-                layers[element.Ref] = layer ??= new PaintLayer(paintOrder.Applied, displayList.Commands[^1]);
+                continue;
+            }
+
+            if (!GeneratesBoxes(element))
+            {
+                layers[element.Ref] = Get();
+            }
+
+            // where a child added to the body later on would paint, too
+            if (capture.PageLayer is null && element.Ref is not IPseudoElement && element.Ref.ParentElement is null)
+            {
+                capture.PageLayer = Get();
+            }
+            else if (capture.BodyLayer is null && element.Parent is ElementRenderNode { Ref: IHtmlBodyElement })
+            {
+                capture.BodyLayer = Get();
             }
         }
+
+        PaintLayer Get() => layer ??= new PaintLayer([.. paintOrder.Applied], displayList.Commands[^1]);
     }
 
     private enum FlowChildKind
@@ -670,9 +687,6 @@ public sealed partial class HtmlRenderer
             var box = ResolveBoxStyle(styleMap, element.Ref);
             var marginLeft = ParseLength(styleMap, "margin-left", _containingWidth, 0f, allowAuto: true);
             var marginRight = ParseLength(styleMap, "margin-right", _containingWidth, 0f, allowAuto: true);
-            var isDecorated = box.BorderWidth.Top > 0f || box.BorderWidth.Right > 0f || box.BorderWidth.Bottom > 0f || box.BorderWidth.Left > 0f ||
-                              box.Padding.Top > 0f || box.Padding.Right > 0f || box.Padding.Bottom > 0f || box.Padding.Left > 0f ||
-                              box.BackgroundPaint is not RenderColorPaint { Color.A: 0 };
             var (relativeX, relativeY) = ResolveInlineRelativeOffset(styleMap, _containingWidth);
             var inlineLeft = ParseLength(styleMap, "left", _containingWidth, float.NaN, allowAuto: true);
             var inlineRight = ParseLength(styleMap, "right", _containingWidth, float.NaN, allowAuto: true);
@@ -686,7 +700,7 @@ public sealed partial class HtmlRenderer
                 Parent = parentBox,
                 MarginLeft = float.IsNaN(marginLeft) ? 0f : marginLeft,
                 MarginRight = float.IsNaN(marginRight) ? 0f : marginRight,
-                IsDecorated = isDecorated,
+                IsDecorated = HasInlineDecorations(box),
                 ClipsBackgroundToText = HasTextBackgroundClip(box, styleMap),
                 BaselineShift = ResolveInlineBaselineShift(styleMap, style, parentStyle, _context, out var lineEdge),
                 LineEdge = lineEdge,
@@ -1417,6 +1431,20 @@ public sealed partial class HtmlRenderer
         return index;
     }
 
+    // the text of some pieces in a run; a right-to-left one is shaped from its logical text: its
+    // pieces in reverse
+    private static string GetRunText(List<InlinePiece> visualOrder, int first, int last)
+    {
+        var run = new StringBuilder();
+
+        for (var index = first; index <= last; index++)
+        {
+            run.Append(visualOrder[visualOrder[first].Style.IsRightToLeftRun ? first + last - index : index].Text);
+        }
+
+        return run.ToString();
+    }
+
     private static bool IsHangingSpace(InlinePiece piece) =>
         piece.Collapsible || piece.Style.WhiteSpace is WhiteSpaceMode.PreWrap;
 
@@ -1973,15 +2001,7 @@ public sealed partial class HtmlRenderer
                     }
                 }
 
-                // A right-to-left run is shaped from its logical text: its pieces in reverse.
-                var run = new StringBuilder();
-
-                for (var runIndex = first; runIndex <= last; runIndex++)
-                {
-                    run.Append(visualOrder[piece.Style.IsRightToLeftRun ? first + last - runIndex : runIndex].Text);
-                }
-
-                var text = run.ToString();
+                var text = GetRunText(visualOrder, first, last);
 
                 // the spaces left out are not painted, but can be selected
                 for (var spaceIndex = index; spaceIndex < first; spaceIndex++)
@@ -2012,6 +2032,13 @@ public sealed partial class HtmlRenderer
                     };
 
                     var fragment = CreateRunFragment(context, visualOrder, first, last, text, runX, lineTop + (piece.Box?.RelativeY ?? 0f), lineHeight, runStyle);
+
+                    // what a change of the lines alone has to paint (see LayoutSnapshot.TryRepaint)
+                    if (fragment is not null && (first > index || last < runEnd - 1))
+                    {
+                        fragment.Decorated = (GetRunText(visualOrder, index, runEnd - 1), visualOrder[index].X + (piece.Box?.RelativeX ?? 0f));
+                    }
+
                     var runStart = displayList.Commands.Count;
                     DrawTextFragment(context, displayList, text, runX, textBaseline, runStyle, fragment);
                     paintedRuns.Add((piece.Box, runStart, displayList.Commands.Count));
@@ -2599,29 +2626,34 @@ public sealed partial class HtmlRenderer
                 PaintBrokenImageMark(displayList, left, boxBaseline - ascent + ((height - BrokenImageIconSize) / 2f), BrokenImageIconSize, BrokenImageIconSize);
             }
 
-            if (!box.IsDecorated || width <= 0f || box.TextStyle.IsHidden || box.IsPositioned != positioned)
+            var isAnchored = context.RecordsPaintAnchors && s_trialDepth == 0 && !box.ClipsBackgroundToText && !box.IsBrokenImage;
+
+            if (!(box.IsDecorated || isAnchored) || width <= 0f || box.TextStyle.IsHidden || box.IsPositioned != positioned)
             {
                 continue;
             }
 
             var isWhole = box.StartsOnLine && box.EndsOnLine;
-            var radii = isWhole ? box.Box.BorderRadius : RenderCornerRadii.Zero;
+            var rect = new RenderRect(left, top, width, height);
             var borderWidths = new EdgeSizes(
                 box.Box.BorderWidth.Top,
                 (box.EdgesReversed ? box.StartsOnLine : box.EndsOnLine) ? box.Box.BorderWidth.Right : 0f,
                 box.Box.BorderWidth.Bottom,
                 (box.EdgesReversed ? box.EndsOnLine : box.StartsOnLine) ? box.Box.BorderWidth.Left : 0f);
 
-            if (box.ClipsBackgroundToText)
+            if (isAnchored)
             {
-                textClippedBackgrounds.Add(new TextClippedInlineBackground(box, new RenderRect(left, top, width, height), radii, displayList.Commands.Count));
-            }
-            else
-            {
-                PaintBackground(displayList, box.Box.BackgroundPaint, left, top, width, height, radii);
+                var border = new RenderRect(borderWidths.Left, borderWidths.Top, borderWidths.Right, borderWidths.Bottom);
+                PaintAnchoredInlineBox(displayList, new InlinePaintAnchorCommand(box.Node.Ref, GetPaintKey(box.Node), rect, border, isWhole, 0), box.Box);
+                continue;
             }
 
-            PaintBorder(displayList, box.Box.BorderColor, left, top, width, height, borderWidths, radii, box.Box.BorderStyle);
+            if (box.ClipsBackgroundToText)
+            {
+                textClippedBackgrounds.Add(new TextClippedInlineBackground(box, rect, isWhole ? box.Box.BorderRadius : RenderCornerRadii.Zero, displayList.Commands.Count));
+            }
+
+            PaintInlineBoxDecorations(displayList, box.Box, rect, borderWidths, isWhole, paintsBackground: !box.ClipsBackgroundToText);
         }
 
         static int Depth(InlineBox box)
@@ -2636,6 +2668,40 @@ public sealed partial class HtmlRenderer
             return depth;
         }
     }
+
+    private static void PaintInlineBoxDecorations(DisplayList displayList, BoxStyle box, RenderRect rect, EdgeSizes borderWidths, bool isWhole, bool paintsBackground = true)
+    {
+        var radii = isWhole ? box.BorderRadius : RenderCornerRadii.Zero;
+
+        if (paintsBackground)
+        {
+            PaintBackground(displayList, box.BackgroundPaint, rect.X, rect.Y, rect.Width, rect.Height, radii);
+        }
+
+        PaintBorder(displayList, box.BorderColor, rect.X, rect.Y, rect.Width, rect.Height, borderWidths, radii, box.BorderStyle);
+    }
+
+    /// <summary>
+    /// Paints the decorations of an inline box on a line behind what marks them in a frame, for
+    /// painting them again in another style (see LayoutSnapshot.TryRepaint).
+    /// </summary>
+    private static void PaintAnchoredInlineBox(DisplayList displayList, InlinePaintAnchorCommand anchor, BoxStyle box)
+    {
+        var decorations = new DisplayList();
+
+        if (HasInlineDecorations(box))
+        {
+            PaintInlineBoxDecorations(decorations, box, anchor.Rect, new EdgeSizes(anchor.Border.Y, anchor.Border.Width, anchor.Border.Height, anchor.Border.X), anchor.IsWhole);
+        }
+
+        displayList.Add(anchor with { Count = decorations.Commands.Count });
+        displayList.InsertRange(displayList.Commands.Count, decorations.Commands);
+    }
+
+    private static bool HasInlineDecorations(BoxStyle box) =>
+        box.BorderWidth.Top > 0f || box.BorderWidth.Right > 0f || box.BorderWidth.Bottom > 0f || box.BorderWidth.Left > 0f ||
+        box.Padding.Top > 0f || box.Padding.Right > 0f || box.Padding.Bottom > 0f || box.Padding.Left > 0f ||
+        box.BackgroundPaint is not RenderColorPaint { Color.A: 0 };
 
     /// <summary>
     /// Inserts the backgrounds of the line's `background-clip: text` fragments, each masked by the

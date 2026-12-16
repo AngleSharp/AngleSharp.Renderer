@@ -61,6 +61,12 @@ public sealed partial class HtmlRenderer
         /// <summary>The width of what paints nothing (a space widened by justification or a tab).</summary>
         public float? FixedWidth { get; init; }
 
+        /// <summary>
+        /// Gets the text and where it starts as painted once lines cross it, if that differs: the
+        /// spaces at its edges are only seen then.
+        /// </summary>
+        public (string Text, float X)? Decorated { get; set; }
+
         public float Width => _width ??= FixedWidth ?? MeasureWidth(Text);
 
         private (int[] Boundaries, float[] Stops) Carets => _carets ??= ComputeCarets();
@@ -191,6 +197,12 @@ public sealed partial class HtmlRenderer
         /// <summary>The horizontal extent of the characters from one index to another, whole clusters.</summary>
         public (float Left, float Right) GetExtent(int start, int end)
         {
+            // all of it, as of most of what is selected: no need to measure every cluster
+            if (start == 0 && end == Text.Length)
+            {
+                return (X, X + Width);
+            }
+
             var (boundaries, stops) = Carets;
             var first = 0;
             var last = boundaries.Length - 1;
@@ -627,6 +639,20 @@ public sealed partial class HtmlRenderer
         }
 
         /// <summary>
+        /// Creates the map of a list whose text is where the other one has it, though it may look
+        /// different.
+        /// </summary>
+        public TextMap(TextMap other)
+        {
+            OverscanTop = other.OverscanTop;
+            _entries = other._entries;
+            _document = other._document;
+            _styles = other._styles;
+            _texts = other._texts;
+            _textOrder = other._textOrder;
+        }
+
+        /// <summary>
         /// Gets if text is painted at the point (in the list), e.g., for showing the cursor of
         /// text. Does not touch the DOM.
         /// </summary>
@@ -904,6 +930,31 @@ public sealed partial class HtmlRenderer
             {
                 if (!order.TryGetValue(segment.Node, out var node) || node < selection.Start.Node || node > selection.End.Node)
                 {
+                    continue;
+                }
+
+                // all of the node is selected, only what is not of it (e.g. an ellipsis) isn't
+                if (node > selection.Start.Node && node < selection.End.Node)
+                {
+                    var first = segment.Start;
+                    var last = segment.Start + segment.Length - 1;
+
+                    while (first <= last && fragment.GetSource(first) is null)
+                    {
+                        first++;
+                    }
+
+                    while (last >= first && fragment.GetSource(last) is null)
+                    {
+                        last--;
+                    }
+
+                    if (first <= last)
+                    {
+                        start = start < 0 ? first : start;
+                        end = last + 1;
+                    }
+
                     continue;
                 }
 

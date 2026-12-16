@@ -102,6 +102,35 @@ public sealed class CompositedAnimationTests
         Assert.Equal(0, Differences(frame.Rasterize(), full.Rasterize()));
     }
 
+    [Theory]
+    [InlineData("document removal")]
+    [InlineData("display: none")]
+    public async Task AnAnimationWhoseElementIsGoneEndsTheFramesToCome(string how)
+    {
+        var (document, harness) = await OpenAsync("@keyframes spin { to { transform: rotate(360deg) } } #box { position: absolute; animation: spin 2s linear infinite }");
+        Assert.True(harness.PrepareFrame().IsAnimating);
+
+        if (how == "display: none")
+        {
+            document.GetElementById("box")!.SetAttribute("style", how);
+        }
+        else
+        {
+            document.GetElementById("box")!.Remove();
+        }
+
+        // a host paints frames for as long as the last one was animating
+        var frame = harness.UpdateFrame() ?? harness.PrepareFrame();
+
+        for (var tick = 0; tick < 3 && frame.IsAnimating; tick++)
+        {
+            harness.AdvanceTime(TimeSpan.FromMilliseconds(16));
+            frame = harness.UpdateFrame() ?? harness.PrepareFrame();
+        }
+
+        Assert.False(frame.IsAnimating);
+    }
+
     [Fact]
     public async Task ATransitionOfTheTransformNeedsNoLayout()
     {

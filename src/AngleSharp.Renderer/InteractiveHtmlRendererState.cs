@@ -21,8 +21,9 @@ internal sealed partial class InteractiveHtmlRendererState : IDomHarness, AngleS
     private double _clockMs;
     // if the clock moved since the layout was brought up to date with it (see TryAdvanceAnimations)
     private bool _hasTimeAdvanced;
-    // if the animations were brought up to date since the last frame was given out
-    private bool _hasAnimatedSinceFrame;
+    // if anything was still playing when the animations were brought up to date since the last
+    // frame was given out (null if they were not)
+    private bool? _isPlayingSinceFrame;
     private IElement? _hoveredElement;
     private IDocument? _frameDocument;
     private bool _isFrameScrollShiftable;
@@ -325,8 +326,8 @@ internal sealed partial class InteractiveHtmlRendererState : IDomHarness, AngleS
     /// <see cref="HtmlRenderer.LayoutSnapshot.GetStateEffect"/>), as far as the layout of the
     /// last frame knows; without one, any element may be styled differently.
     /// </summary>
-    private HtmlRenderer.StateEffect GetStateEffect(IElement element, string pseudoClass) =>
-        _metrics is { } metrics ? metrics.GetStateEffect(element, pseudoClass) : HtmlRenderer.StateEffect.Unconfined;
+    private HtmlRenderer.StateEffect GetStateEffect(IElement element, string pseudoClass, List<(IElement, bool)>? siblings = null) =>
+        _metrics is { } metrics ? metrics.GetStateEffect(element, pseudoClass, siblings) : HtmlRenderer.StateEffect.Unconfined;
 
     /// <summary>
     /// Takes the elements whose given state changed into the next frame: styled and laid out
@@ -339,7 +340,7 @@ internal sealed partial class InteractiveHtmlRendererState : IDomHarness, AngleS
 
         foreach (var element in elements)
         {
-            switch (GetStateEffect(element, pseudoClass))
+            switch (GetStateEffect(element, pseudoClass, restyled))
             {
                 case HtmlRenderer.StateEffect.Unconfined:
                     OnPaintInvalidated();
@@ -388,21 +389,21 @@ internal sealed partial class InteractiveHtmlRendererState : IDomHarness, AngleS
             return;
         }
 
+        // the element itself may show something else (e.g. its value), its subtree is looked at
+        var restyled = new List<(IElement, bool)> { (element, true) };
+
         foreach (var state in s_ownStates)
         {
-            if (GetStateEffect(element, state) == HtmlRenderer.StateEffect.Unconfined)
+            if (GetStateEffect(element, state, restyled) == HtmlRenderer.StateEffect.Unconfined)
             {
                 OnPaintInvalidated();
                 return;
             }
         }
 
-        // the element itself may show something else (e.g. its value), its subtree is looked at
-        var restyled = new List<(IElement, bool)> { (element, true) };
-
         for (var ancestor = element.ParentElement; ancestor is not null; ancestor = ancestor.ParentElement)
         {
-            switch (GetStateEffect(ancestor, "focus-within"))
+            switch (GetStateEffect(ancestor, "focus-within", restyled))
             {
                 case HtmlRenderer.StateEffect.Unconfined:
                     OnPaintInvalidated();
@@ -597,7 +598,7 @@ internal sealed partial class InteractiveHtmlRendererState : IDomHarness, AngleS
         _isPreparingFrame = true;
         _hasChangedSinceFrame = false;
         _hasTimeAdvanced = false;
-        _hasAnimatedSinceFrame = false;
+        _isPlayingSinceFrame = null;
 
         try
         {
@@ -625,7 +626,13 @@ internal sealed partial class InteractiveHtmlRendererState : IDomHarness, AngleS
             _lastFrame = frame;
             _lastFrameLayout = snapshot;
             _isFrameScrollShiftable = frame.IsScrollShiftable;
-            frame.IsAnimating = frame.IsPartial || _animationTracker.IsAnimating || _transitionTracker.HasRunningTransitions || HasRunningScriptAnimations || snapshot.Subframes.Values.Any(static entry => entry.Frame?.IsAnimating == true);
+
+            if (!frame.IsPartial)
+            {
+                CancelUnrenderedAnimations(snapshot);
+            }
+
+            frame.IsAnimating = frame.IsPartial || _animationTracker.IsAnimating || _transitionTracker.HasRunningTransitions || HasRunningScriptAnimations || HasAnimatingSubframe(snapshot);
 
             if (!frame.IsPartial)
             {
@@ -684,7 +691,7 @@ internal sealed partial class InteractiveHtmlRendererState : IDomHarness, AngleS
         KeepMutations(_metricsObserver!.Flush());
         var metrics = _metrics;
 
-        if ((_pendingMutations.Count > 0 || _pendingRestyles.Count > 0) && metrics is not null && (_metricsViewport != viewport || !metrics.TryUpdate(_pendingMutations, _pendingRestyles)))
+        if ((_pendingMutations.Count > 0 || _pendingRestyles.Count > 0) && metrics is not null && (_metricsViewport != viewport || !TryUpdateLayout(metrics)))
         {
             metrics = null;
         }
@@ -722,6 +729,18 @@ internal sealed partial class InteractiveHtmlRendererState : IDomHarness, AngleS
         return metrics;
     }
 
+    // Takes the pending changes into the layout, if that is possible without a full one.
+    private bool TryUpdateLayout(HtmlRenderer.LayoutSnapshot layout)
+    {
+        if (!layout.TryUpdate(_pendingMutations, _pendingRestyles))
+        {
+            return false;
+        }
+
+        CancelUnrenderedAnimations(layout);
+        return true;
+    }
+
     /// <summary>
     /// Lays out the document as the next frame (see <see cref="PrepareFrame(int, bool)"/>) for a
     /// read of its geometry, without telling anyone: the frame is the one <see cref="UpdateFrame"/>
@@ -756,7 +775,7 @@ internal sealed partial class InteractiveHtmlRendererState : IDomHarness, AngleS
                 _lastFrame = frame;
                 _lastFrameLayout = snapshot;
                 _hasTimeAdvanced = false;
-                _hasAnimatedSinceFrame = false;
+                _isPlayingSinceFrame = null;
                 return snapshot;
             }
         }
@@ -785,15 +804,18 @@ internal sealed partial class InteractiveHtmlRendererState : IDomHarness, AngleS
         {
             // an animation or transition started by the changes needs the frames to come, one
             // that ended since does not
-            var isAnimating = _animationTracker.HasRunningAnimations || _transitionTracker.HasRunningTransitions;
-            frame.IsAnimating = _hasAnimatedSinceFrame ? isAnimating || _animationTracker.IsAnimating : isAnimating || frame.IsAnimating;
-            _hasAnimatedSinceFrame = false;
+            frame.IsAnimating = _animationTracker.HasRunningAnimations || _transitionTracker.HasRunningTransitions ||
+                (_isPlayingSinceFrame is { } isPlaying ? isPlaying || HasAnimatingSubframe(_lastFrameLayout) : frame.IsAnimating);
+            _isPlayingSinceFrame = null;
             FrameUpdated?.Invoke(this, EventArgs.Empty);
         }
 
         DispatchAnimationEvents();
         return frame;
     }
+
+    private static bool HasAnimatingSubframe(HtmlRenderer.LayoutSnapshot? layout) =>
+        layout is not null && layout.Subframes.Values.Any(static entry => entry.Frame?.IsAnimating == true);
 
     private RenderedFrame? UpdateLastFrame()
     {
@@ -819,7 +841,7 @@ internal sealed partial class InteractiveHtmlRendererState : IDomHarness, AngleS
             return null;
         }
 
-        if ((_pendingMutations.Count > 0 || _pendingRestyles.Count > 0) && !metrics.TryUpdate(_pendingMutations, _pendingRestyles))
+        if ((_pendingMutations.Count > 0 || _pendingRestyles.Count > 0) && !TryUpdateLayout(metrics))
         {
             _metrics = null;
             _pendingMutations.Clear();
@@ -865,10 +887,10 @@ internal sealed partial class InteractiveHtmlRendererState : IDomHarness, AngleS
                     return false;
                 }
             }
-
-            _hasAnimatedSinceFrame = true;
         }
 
+        // without a running element nothing plays anymore (e.g. the only one was hidden since)
+        _isPlayingSinceFrame = elements.Count > 0 && _animationTracker.IsAnimating;
         _hasTimeAdvanced = false;
         return true;
     }

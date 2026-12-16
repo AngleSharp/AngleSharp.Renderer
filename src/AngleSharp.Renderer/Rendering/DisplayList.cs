@@ -569,6 +569,19 @@ internal sealed record PaintAnchorCommand(AngleSharp.Dom.IElement Element, objec
 internal sealed record PaintAnchorEndCommand : RenderCommand;
 
 /// <summary>
+/// Marks the commands after it as the decorations of an inline box on one line, also if it has
+/// none (yet), like <see cref="PaintAnchorCommand"/> does for a block. A single command, as there
+/// is one for every link of a page.
+/// </summary>
+/// <param name="Element">The element of the box.</param>
+/// <param name="Key">What identifies the box from layout to layout (see <see cref="PaintAnchorCommand"/>).</param>
+/// <param name="Rect">The border box on the line.</param>
+/// <param name="Border">The border widths on the line: left, top, right and bottom as X, Y, Width and Height.</param>
+/// <param name="IsWhole">If all of the box is on the line.</param>
+/// <param name="Count">How many commands the decorations are.</param>
+internal sealed record InlinePaintAnchorCommand(AngleSharp.Dom.IElement Element, object Key, RenderRect Rect, RenderRect Border, bool IsWhole, int Count) : RenderCommand;
+
+/// <summary>
 /// Ends the box started by the matching <see cref="PushViewportAnchorCommand"/>.
 /// </summary>
 public sealed record PopViewportAnchorCommand : RenderCommand;

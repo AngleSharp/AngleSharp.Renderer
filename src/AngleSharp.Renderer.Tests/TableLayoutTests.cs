@@ -114,6 +114,81 @@ public sealed class TableLayoutTests
         Assert.True(below.Y > plain.Y);
     }
 
+    [Theory]
+    [InlineData(true, "height=\"12\"", "", "middle")]
+    [InlineData(true, "", "height:12px;", "baseline")]
+    [InlineData(true, "height=\"12\" rowspan=\"2\"", "", "top")]
+    [InlineData(false, "height=\"12\"", "", "middle")]
+    [InlineData(false, "", "height:12px;", "bottom")]
+    public async Task CellHeight_IsAtLeastItsContentHeight(bool standardsMode, string attributes, string height, string align)
+    {
+        async Task<DisplayList> LayoutCellAsync(string cellAttributes, string cellHeight) =>
+            await LayoutAsync($$"""
+                <table style="border-spacing:0">
+                  <tr><td {{cellAttributes}} style="{{cellHeight}} padding:3px; border:2px solid blue; vertical-align:{{align}}; background-color:#ff0000">First<br>Second<br>Third</td></tr>
+                  <tr></tr>
+                </table>
+                <table style="border-spacing:0"><tr><td style="padding:0; background-color:#00ff00">After</td></tr></table>
+                """, standardsMode);
+
+        var actual = await LayoutCellAsync(attributes, height);
+        var reference = await LayoutCellAsync(attributes.Replace("height=\"12\"", ""), "");
+        var cell = SingleFill(actual, Red).Rect;
+        var after = SingleFill(actual, Green).Rect;
+        var third = SingleText(actual, "Third");
+
+        Assert.Equal(SingleFill(reference, Red).Rect.Height, cell.Height, precision: 2);
+        Assert.True(third.Y < cell.Y + cell.Height);
+        Assert.True(after.Y >= cell.Y + cell.Height);
+    }
+
+    [Theory]
+    [InlineData(true, 110f)]
+    [InlineData(false, 100f)]
+    public async Task CellHeight_LargerThanContentIsPreserved(bool standardsMode, float expectedHeight)
+    {
+        var displayList = await LayoutAsync("""
+            <table style="border-spacing:0; empty-cells:show"><tr>
+              <td style="height:100px; padding:3px; border:2px solid blue; background-color:#ff0000">Text</td>
+            </tr></table>
+            """, standardsMode);
+
+        Assert.Equal(expectedHeight, SingleFill(displayList, Red).Rect.Height, precision: 2);
+    }
+
+    [Theory]
+    [InlineData("30px", 51f)]
+    [InlineData("-10px", 13f)]
+    public async Task CellHeight_IncludesLastChildMarginInItsNaturalHeight(string marginBottom, float expectedHeight)
+    {
+        var displayList = await LayoutAsync($$"""
+            <table style="border-spacing:0; background-color:#ffff00"><tr>
+              <td style="width:20px; height:12px; padding:0; border-bottom:1px solid blue">
+                <div style="height:20px; margin-bottom:{{marginBottom}}"></div>
+              </td>
+            </tr></table>
+            """);
+
+        Assert.Equal(expectedHeight, SingleFill(displayList, Yellow).Rect.Height, precision: 2);
+    }
+
+    [Fact]
+    public async Task CellWithoutTextBaseline_UsesExpandedContentHeightForBaseline()
+    {
+        var displayList = await LayoutAsync("""
+            <table style="border-spacing:0; background-color:#ffff00"><tr>
+              <td style="height:1px; padding:0; vertical-align:baseline">
+                <div style="height:50px"></div>
+              </td>
+              <td style="padding:0; vertical-align:baseline">Text</td>
+            </tr></table>
+            """);
+
+        var text = SingleText(displayList, "Text");
+
+        Assert.Equal(50f, text.Y, precision: 2);
+    }
+
     [Fact]
     public async Task BaselineAlignedCells_ShareTheirFirstBaseline()
     {
@@ -508,10 +583,70 @@ public sealed class TableLayoutTests
         Assert.Equal(10f, SingleFill(displayList, Yellow).Rect.Height);
     }
 
-    private static async Task<DisplayList> LayoutAsync(string bodyHtml)
+    // https://github.com/AngleSharp/AngleSharp.Renderer/issues/69
+    [Theory]
+    [InlineData("align=\"left\" width=\"100%\"", "")]
+    [InlineData("align=\"left\" width=\"100%\"", "width=\"100%\"")]
+    [InlineData("align=\"right\" width=\"100%\"", "")]
+    [InlineData("style=\"float:left; width:100%\"", "")]
+    public async Task TableAfterFullWidthFloatedTable_GoesBelowIt(string firstAttributes, string secondAttributes)
+    {
+        var displayList = await LayoutAsync($$"""
+            <table {{firstAttributes}} cellspacing="0"><tr><td style="padding:0; height:20px; background-color:#ff0000"></td></tr></table>
+            <table {{secondAttributes}} cellspacing="0"><tr><td style="padding:0; width:50px; height:10px; background-color:#00ff00"></td></tr></table>
+            """);
+
+        var first = SingleFill(displayList, Red).Rect;
+        var second = SingleFill(displayList, Green).Rect;
+
+        Assert.Equal(new RenderRect(0f, 0f, 400f, 20f), first);
+        Assert.Equal(new RenderRect(0f, 20f, secondAttributes.Length > 0 ? 400f : 50f, 10f), second);
+    }
+
+    [Theory]
+    // fits beside the 100px float
+    [InlineData("width:300px", 100f, 0f, 300f)]
+    // does not fit: below it, where the whole width is free
+    [InlineData("width:301px", 0f, 20f, 301f)]
+    // percentages refer to the containing block, not to what the float leaves over
+    [InlineData("width:50%", 100f, 0f, 200f)]
+    [InlineData("width:100%", 0f, 20f, 400f)]
+    // the top margin counts from the content before it, not from the float
+    [InlineData("width:400px; margin-top:8px", 0f, 20f, 400f)]
+    // margins may overlap the float, only the border box has to fit beside it
+    [InlineData("width:290px; margin-left:20px", 100f, 0f, 290f)]
+    [InlineData("width:290px; margin-right:20px", 100f, 0f, 290f)]
+    [InlineData("width:200px; margin:0 auto", 150f, 0f, 200f)]
+    [InlineData("width:400px; margin-top:30px", 0f, 30f, 400f)]
+    public async Task TableBesideFloat_MovesBelowItOnlyWhenItDoesNotFit(string style, float x, float y, float width)
+    {
+        var displayList = await LayoutAsync($$"""
+            <div style="overflow:hidden">
+              <div style="float:left; width:100px; height:20px"></div>
+              <table style="border-spacing:0; {{style}}"><tr><td style="padding:0; height:10px; background-color:#00ff00"></td></tr></table>
+            </div>
+            """);
+
+        Assert.Equal(new RenderRect(x, y, width, 10f), SingleFill(displayList, Green).Rect);
+    }
+
+    [Fact]
+    public async Task TableBelowStackedFloats_StopsAtTheFirstOneLeavingEnoughSpace()
+    {
+        var displayList = await LayoutAsync("""
+            <div style="float:left; width:300px; height:20px"></div>
+            <div style="float:right; width:100px; height:50px"></div>
+            <table style="border-spacing:0; width:250px"><tr><td style="padding:0; height:10px; background-color:#00ff00"></td></tr></table>
+            """);
+
+        Assert.Equal(new RenderRect(0f, 20f, 250f, 10f), SingleFill(displayList, Green).Rect);
+    }
+
+    private static async Task<DisplayList> LayoutAsync(string bodyHtml, bool standardsMode = true)
     {
         var context = BrowsingContext.New(Configuration.Default.WithCss());
-        var document = await context.OpenAsync(request => request.Content($"<!doctype html><html><body style=\"margin:0\">{bodyHtml}</body></html>"));
+        var doctype = standardsMode ? "<!doctype html>" : string.Empty;
+        var document = await context.OpenAsync(request => request.Content($"{doctype}<html><body style=\"margin:0\">{bodyHtml}</body></html>"));
 
         return new HtmlRenderer().BuildDisplayList(document, new DefaultRenderDevice
         {

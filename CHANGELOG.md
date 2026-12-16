@@ -1,7 +1,25 @@
+# 0.13.1
+
+Released on Wednesday, December 16 2026.
+
+- Improved performance of hovering, selecting text and painting on large pages
+- Improved performance of grid layouts whose items size their rows
+- Improved updates for style sheets, classes and boxes added by scripts, which no longer need a full layout in many cases
+- Fixed animations of removed elements requesting frames forever
+- Fixed paint order of a shown box given another `z-index` in an updated frame
+- Fixed position of boxes shown later in a flex or grid container that is not positioned
+- Improved the performance of PNG encoding, which makes `RenderToPng` about twice as fast
+- Fixed table cells with a height smaller than their content not expanding to fit it (#70)
+- Fixed a table that does not fit beside a float being placed there anyway, sticking out of its container, instead of below the float (#69)
+- Fixed the same for other boxes with a formatting context of their own
+- Fixed percentages of such boxes and tables referring to the space a float leaves over instead of to the containing block
+- Fixed the margins of such boxes and tables being added to the float beside them instead of overlapping it
+
 # 0.13.0
 
 Released on Tuesday, November 24 2026.
 
+- Improved repainting an animated inline SVG
 - Fixed variable web fonts always being drawn with their default instance, bolder weights synthesized
 - Fixed `@font-face` matching ignoring weight ranges
 - Fixed `background-clip: text` on inline boxes painting the whole box instead of only its glyphs
@@ -35,7 +53,6 @@ Released on Tuesday, November 24 2026.
 - Fixed percentage heights of the items of a flex container that got its height from its own flex container being treated as `auto`
 - Fixed a positioned pseudo-element covering its element being hit instead of the positioned boxes in that element
 - Fixed the bounding box of SVG `image` elements being unknown
-- Improved repainting an animated inline SVG
 - Updated minimum version of AngleSharp to 1.11.0
 - Updated to use a minimum of AngleSharp.Css 1.6.0
 - Updated the document of an iframe to keep the render device of its browsing context, if it has one of its own

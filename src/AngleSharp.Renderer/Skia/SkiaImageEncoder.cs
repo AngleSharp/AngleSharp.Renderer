@@ -34,15 +34,40 @@ internal static class SkiaImageEncoder
                 return Encode(opaque, SKEncodedImageFormat.Jpeg, quality, "image/jpeg");
             }
 
-            return format == RenderImageFormat.Webp
-                ? Encode(source, SKEncodedImageFormat.Webp, quality, "image/webp")
-                : Encode(source, SKEncodedImageFormat.Png, 100, "image/png");
+            if (format == RenderImageFormat.Webp)
+            {
+                return Encode(source, SKEncodedImageFormat.Webp, quality, "image/webp");
+            }
+
+            using var pixmap = new SKPixmap(info, handle.AddrOfPinnedObject(), pixels.RowBytes);
+            return EncodePng(pixmap);
         }
         finally
         {
             handle.Free();
         }
     }
+
+    /// <summary>
+    /// Encodes pixels (premultiplied RGBA) as PNG. Skia's defaults try every row filter on each
+    /// row and compress at level 6, which took most of the time of rendering a page. Rendered
+    /// pages are mostly flat areas and text repeating from row to row, where the Up filter alone
+    /// compresses about as well; see BASELINE.md for the numbers. An opaque image (nearly every
+    /// page) is written without its alpha channel, a quarter less to filter and compress.
+    /// </summary>
+    public static RenderedImage EncodePng(SKPixmap pixels)
+    {
+        using var opaque = IsOpaque(pixels) ? pixels.WithAlphaType(SKAlphaType.Opaque) : null;
+        using var data = (opaque ?? pixels).Encode(s_pngOptions)
+            ?? throw new InvalidOperationException("Unable to encode the rendered image as PNG.");
+        return new RenderedImage(data.ToArray(), pixels.Width, pixels.Height, "image/png");
+    }
+
+    private static readonly SKPngEncoderOptions s_pngOptions = new(SKPngEncoderFilterFlags.Up, 5);
+
+    // the alpha of an RGBA pixel is the highest byte of a little-endian integer
+    private static bool IsOpaque(SKPixmap pixels) =>
+        BitConverter.IsLittleEndian && !MemoryMarshal.Cast<byte, uint>(pixels.GetPixelSpan()).ContainsAnyExceptInRange(0xFF000000u, 0xFFFFFFFFu);
 
     private static RenderedImage Encode(SKImage image, SKEncodedImageFormat format, int quality, string mimeType)
     {
