@@ -148,12 +148,45 @@ public sealed class TableLayoutTests
     public async Task CellHeight_LargerThanContentIsPreserved(bool standardsMode, float expectedHeight)
     {
         var displayList = await LayoutAsync("""
-            <table style="border-spacing:0"><tr>
+            <table style="border-spacing:0; empty-cells:show"><tr>
               <td style="height:100px; padding:3px; border:2px solid blue; background-color:#ff0000">Text</td>
             </tr></table>
             """, standardsMode);
 
         Assert.Equal(expectedHeight, SingleFill(displayList, Red).Rect.Height, precision: 2);
+    }
+
+    [Theory]
+    [InlineData("30px", 51f)]
+    [InlineData("-10px", 13f)]
+    public async Task CellHeight_IncludesLastChildMarginInItsNaturalHeight(string marginBottom, float expectedHeight)
+    {
+        var displayList = await LayoutAsync($$"""
+            <table style="border-spacing:0; background-color:#ffff00"><tr>
+              <td style="width:20px; height:12px; padding:0; border-bottom:1px solid blue">
+                <div style="height:20px; margin-bottom:{{marginBottom}}"></div>
+              </td>
+            </tr></table>
+            """);
+
+        Assert.Equal(expectedHeight, SingleFill(displayList, Yellow).Rect.Height, precision: 2);
+    }
+
+    [Fact]
+    public async Task CellWithoutTextBaseline_UsesExpandedContentHeightForBaseline()
+    {
+        var displayList = await LayoutAsync("""
+            <table style="border-spacing:0; background-color:#ffff00"><tr>
+              <td style="height:1px; padding:0; vertical-align:baseline">
+                <div style="height:50px"></div>
+              </td>
+              <td style="padding:0; vertical-align:baseline">Text</td>
+            </tr></table>
+            """);
+
+        var text = SingleText(displayList, "Text");
+
+        Assert.Equal(50f, text.Y, precision: 2);
     }
 
     [Fact]
