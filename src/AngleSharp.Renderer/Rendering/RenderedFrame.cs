@@ -61,6 +61,7 @@ public sealed class RenderedFrame
     {
         IsAnimating = frame.IsAnimating;
         Metrics = metrics;
+        _textMap = frame._textMap is { } textMap ? new HtmlRenderer.TextMap(textMap) : null;
 
         // its sticky boxes, if they are still where they were
         if (frame.Stickies is { } stickies)

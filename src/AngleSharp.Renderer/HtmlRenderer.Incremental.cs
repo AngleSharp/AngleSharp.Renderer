@@ -3,12 +3,14 @@ namespace AngleSharp.Renderer;
 using System.Globalization;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using AngleSharp.Css;
 using AngleSharp.Css.Dom;
 using AngleSharp.Css.RenderTree;
 using AngleSharp.Dom;
+using AngleSharp.Html.Dom;
 using AngleSharp.Renderer.Rendering;
 using AngleSharp.Renderer.Skia;
 
@@ -210,8 +212,9 @@ public sealed partial class HtmlRenderer
     /// <summary>
     /// Where the not rendered children of a flow would paint: among its <paramref name="Raised"/>
     /// children, in the order they paint, or after <paramref name="End"/>, the flow's last command.
+    /// Those shown since are put among them.
     /// </summary>
-    private sealed record PaintLayer(IReadOnlyList<RaisedChild> Raised, RenderCommand End);
+    private sealed record PaintLayer(List<RaisedChild> Raised, RenderCommand End);
 
     /// <summary>
     /// What a block gave its children to start their layouts from: its content box, its text
@@ -368,7 +371,7 @@ public sealed partial class HtmlRenderer
     /// The layout metrics of a document, kept up to date by laying out again only the boxes that
     /// changed, as long as nothing else can have changed (see <see cref="TryUpdate"/>).
     /// </summary>
-    internal sealed class LayoutSnapshot
+    internal sealed partial class LayoutSnapshot
     {
         private readonly IDocument _document;
         private readonly IRenderDevice _renderDevice;
@@ -403,6 +406,8 @@ public sealed partial class HtmlRenderer
         private readonly bool _isFrameLayout;
         private readonly Dictionary<IElement, (RenderCommand First, int Count)> _ranges;
         private readonly Dictionary<IElement, PaintLayer> _layers;
+        private readonly PaintLayer? _pageLayer;
+        private readonly PaintLayer? _bodyLayer;
         // the boxes laid out again since: if they had a box in the frame and have one now, and
         // each layout with where the box was in the display list before and its commands after
         private readonly Dictionary<IElement, (bool Before, bool Now)> _rendered = new(ReferenceEqualityComparer.Instance);
@@ -462,9 +467,11 @@ public sealed partial class HtmlRenderer
                 ? _movedSincePatch.Concat(_transformedSincePatch).Distinct(ReferenceEqualityComparer.Instance).Cast<IElement>().ToArray()
                 : null;
 
-        // the elements whose own text is painted again in a new style (see TryRepaint), with their new
-        // style map and if their text has no decorations of an ancestor's (which may change as well)
-        private readonly Dictionary<IElement, (Dictionary<string, string> StyleMap, bool HasOwnDecorationsOnly)> _recolors = new(ReferenceEqualityComparer.Instance);
+        // the elements whose own text is painted again in a new style (see TryRepaint), the one their
+        // style maps and those of their ancestors (whose lines cross it) have by then
+        private readonly HashSet<IElement> _recolors = new(ReferenceEqualityComparer.Instance);
+        // the text generated for the pseudo-elements among them, which has no parent telling
+        private readonly Dictionary<IText, IElement> _recoloredGeneratedText = new(ReferenceEqualityComparer.Instance);
         private SiblingSelectors? _siblingSelectors;
         // the elements each compound with `:has()` matched as laid out (null if it cannot be matched)
         private readonly List<(string Compound, HashSet<IElement>? Matches)> _relationalMatches;
@@ -474,6 +481,7 @@ public sealed partial class HtmlRenderer
             _pass = pass;
             _isFrameLayout = isFrameLayout;
             _document = document;
+            AddStyleSheets(document.StyleSheets);
             _renderDevice = renderDevice;
             _context = context;
             _entries = capture.Entries!;
@@ -482,6 +490,8 @@ public sealed partial class HtmlRenderer
             _stickies = capture.Stickies!;
             _ranges = capture.Ranges!;
             _layers = capture.Layers!;
+            _pageLayer = capture.PageLayer;
+            _bodyLayer = capture.BodyLayer;
             _layoutScrollY = layoutScrollY;
             _metrics = new Dictionary<IElement, ElementLayoutMetrics>(metrics, ReferenceEqualityComparer.Instance);
             _pageMetrics = layoutScrollY == 0f ? _metrics : new Dictionary<IElement, ElementLayoutMetrics>(_metrics.Count, ReferenceEqualityComparer.Instance);
@@ -576,10 +586,15 @@ public sealed partial class HtmlRenderer
                     }
 
                     displayList.ReplaceRange(start, range.Count, after);
+
+                    if (after.Count == 0)
+                    {
+                        FindPaintLayer(root)?.Raised.RemoveAll(raised => ReferenceEquals(raised.Element, root));
+                    }
                 }
                 else if (after.Count > 0)
                 {
-                    if (FindPaintPosition(displayList, root) is not (>= 0 and var position))
+                    if (FindPaintPosition(displayList, root, after) is not (>= 0 and var position))
                     {
                         return false;
                     }
@@ -618,6 +633,7 @@ public sealed partial class HtmlRenderer
             _svgRepaints.Clear();
             _svgStyleChanges.Clear();
             _recolors.Clear();
+            _recoloredGeneratedText.Clear();
             _effects.Clear();
             _transformedSincePatch.Clear();
             _repaintsChangeHitTesting = false;
@@ -1096,7 +1112,8 @@ public sealed partial class HtmlRenderer
             var node = _context.GetStyleCollection(element) is { } styleCollection ? window.RenderPartial(element, parentNode, styleCollection) : window.Render(element, parentNode, _renderDevice);
             var styles = new List<(IElement Element, Dictionary<string, string> StyleMap)>();
             var repaints = new List<(object Key, Dictionary<string, string> StyleMap)>();
-            var recolors = new List<(IElement Element, (Dictionary<string, string>, bool) Text)>();
+            var recolors = new List<IElement>();
+            var generatedText = new List<(IText Text, IElement Element)>();
             var effects = new List<(object Key, IElement Previous, Dictionary<string, string> Before, Dictionary<string, string> After, bool IsTransformed)>();
             var changesHitTesting = false;
             // the element may also have moved by its insets (e.g. a sprite showing another frame elsewhere)
@@ -1121,9 +1138,11 @@ public sealed partial class HtmlRenderer
                 _repaints[changed] = styleMap;
             }
 
-            foreach (var (changed, text) in recolors)
+            _recolors.UnionWith(recolors);
+
+            foreach (var (text, pseudoElement) in generatedText)
             {
-                _recolors[changed] = text;
+                _recoloredGeneratedText[text] = pseudoElement;
             }
 
             foreach (var (key, previous, before, after, isTransformed) in effects)
@@ -1227,7 +1246,7 @@ public sealed partial class HtmlRenderer
                         {
                             isDecorated = true;
                         }
-                        else if ((name == "color" || s_textDecorationProperties.Contains(name)) && CanRestyleText(elementNode, after))
+                        else if (name == "color" || s_textDecorationProperties.Contains(name))
                         {
                             isRecolored = true;
                             changesDecorationLines |= name != "color";
@@ -1244,12 +1263,6 @@ public sealed partial class HtmlRenderer
                         !HaveSameCustomProperties(previousNode.ComputedStyle, elementNode.ComputedStyle))
                     {
                         isDecorated = true;
-                    }
-
-                    // the lines of a box are painted across the text of its descendants, too
-                    if (changesDecorationLines && elementNode.Children.OfType<ElementRenderNode>().Any(GeneratesBoxes))
-                    {
-                        return false;
                     }
 
                     styles.Add((target, after));
@@ -1270,16 +1283,9 @@ public sealed partial class HtmlRenderer
                         effects.Add((GetPaintKey(elementNode), previous!, before, after, isTransformed));
                     }
 
-                    if (isRecolored)
+                    if (isRecolored && !TryRecolor(elementNode, after, changesDecorationLines))
                     {
-                        var hasOwnDecorationsOnly = HasNoDecoratingAncestor(target);
-
-                        if (changesDecorationLines && !hasOwnDecorationsOnly)
-                        {
-                            return false;
-                        }
-
-                        recolors.Add((target, (after, hasOwnDecorationsOnly)));
+                        return false;
                     }
                 }
 
@@ -1323,20 +1329,31 @@ public sealed partial class HtmlRenderer
                 return true;
             }
 
-            // text of the element's own, painted by the layout with its fragments (no shadows, no
-            // markers, no small caps, nothing a replaced element or a control paints of its own)
-            static bool CanRestyleText(ElementRenderNode node, Dictionary<string, string> styleMap) =>
-                node.Ref is not IPseudoElement && !IsReplacedElement(node.Ref) && ResolveFormControlKind(node) == FormControlKind.None &&
-                styleMap.GetValueOrDefault("display")?.Contains("list-item", StringComparison.OrdinalIgnoreCase) != true &&
-                styleMap.GetValueOrDefault("text-shadow")?.Trim() is null or "" or "none" &&
-                styleMap.GetValueOrDefault("font-variant-caps")?.Trim() is null or "" or "normal";
-
-            // if the lines of the element's text are its own (no ancestor declares any)
-            bool HasNoDecoratingAncestor(IElement target)
+            // keeps the text of the box to be painted again; with the lines crossing it (which the
+            // lines of a box do with the text of its descendants, too) also that in it
+            bool TryRecolor(ElementRenderNode current, Dictionary<string, string> styleMap, bool changesLines)
             {
-                for (var ancestor = target.ParentElement; ancestor is not null; ancestor = ancestor.ParentElement)
+                if (!CanRestyleText(current, styleMap) ||
+                    (changesLines && (_context.BoxSystems.ContainsKey(current.Ref) || _context.ContentSystems.ContainsKey(current.Ref))))
                 {
-                    if (!_context.StyleMapCache.TryGetValue(ancestor, out var ancestorStyle) || HasOwnTextDecorationLines(ancestorStyle))
+                    return false;
+                }
+
+                var laidOut = LaidOut(current.Ref);
+
+                if (current.Ref is IPseudoElement)
+                {
+                    foreach (var text in _pass.Nodes.TryGetValue(laidOut, out var laidOutNode) ? laidOutNode.Children.OfType<TextRenderNode>() : [])
+                    {
+                        generatedText.Add((text.Ref, laidOut));
+                    }
+                }
+
+                recolors.Add(laidOut);
+
+                foreach (var child in changesLines ? current.Children.OfType<ElementRenderNode>().Where(GeneratesBoxes) : [])
+                {
+                    if (!_context.StyleMapCache.TryGetValue(LaidOut(child.Ref), out var childStyle) || !TryRecolor(child, childStyle, changesLines))
                     {
                         return false;
                     }
@@ -1344,6 +1361,18 @@ public sealed partial class HtmlRenderer
 
                 return true;
             }
+
+            // text of the element's own, painted by the layout with its fragments (no shadows, no
+            // markers, no small caps, nothing a replaced element or a control paints of its own)
+            static bool CanRestyleText(ElementRenderNode node, Dictionary<string, string> styleMap) =>
+                (!IsReplacedElement(node.Ref) || PaintsNoText(node.Ref)) && ResolveFormControlKind(node) == FormControlKind.None &&
+                styleMap.GetValueOrDefault("display")?.Contains("list-item", StringComparison.OrdinalIgnoreCase) != true &&
+                styleMap.GetValueOrDefault("text-shadow")?.Trim() is null or "" or "none" &&
+                styleMap.GetValueOrDefault("font-variant-caps")?.Trim() is null or "" or "normal";
+
+            // an image has nothing in its color, unless it could not be loaded and shows its alt text
+            static bool PaintsNoText(IElement replaced) =>
+                replaced is IPseudoElement || (replaced is IHtmlImageElement && !IsBrokenImage(replaced));
         }
 
         /// <summary>
@@ -1713,7 +1742,9 @@ public sealed partial class HtmlRenderer
             var commands = displayList.Commands;
             var repainted = new HashSet<object>();
             var replacements = new List<(int Start, int Count, IReadOnlyList<RenderCommand> Commands)>();
+            var fragment = default(TextFragment);
             var fragmentOwner = default(IElement);
+            var textLines = new Dictionary<IElement, TextLines?>(ReferenceEqualityComparer.Instance);
 
             for (var i = 0; i < commands.Count; i++)
             {
@@ -1758,13 +1789,24 @@ public sealed partial class HtmlRenderer
                         i = end;
                         break;
                     }
-                    case PushTextFragmentCommand { Fragment: var fragment } when _recolors.Count > 0:
+                    case InlinePaintAnchorCommand anchor when _repaints.TryGetValue(anchor.Key, out var styleMap):
+                    {
+                        var buffer = new DisplayList { Fonts = displayList.Fonts };
+                        PaintAnchoredInlineBox(buffer, anchor, ResolveBoxStyle(styleMap, anchor.Element));
+                        replacements.Add((i, 1 + anchor.Count, buffer.Commands));
+                        repainted.Add(anchor.Key);
+                        i += anchor.Count;
+                        break;
+                    }
+                    case PushTextFragmentCommand push when _recolors.Count > 0:
+                        fragment = push.Fragment;
                         fragmentOwner = null;
 
                         for (var segment = 0; segment < fragment.Segments.Length; segment++)
                         {
-                            var owner = fragment.Segments[segment].Node.ParentElement;
-                            var restyled = owner is not null && _recolors.ContainsKey(owner) ? owner : null;
+                            var node = fragment.Segments[segment].Node;
+                            var owner = node.ParentElement;
+                            var restyled = owner is not null && _recolors.Contains(owner) ? owner : _recoloredGeneratedText.GetValueOrDefault(node);
 
                             // a run of the text of several elements of which some are restyled
                             if (segment > 0 && restyled != fragmentOwner)
@@ -1780,7 +1822,7 @@ public sealed partial class HtmlRenderer
                         fragmentOwner = null;
                         break;
                     case DrawTextCommand text when fragmentOwner is not null:
-                        if (RestyleText(text, fragmentOwner, _recolors[fragmentOwner]) is not { } restyledText)
+                        if (RestyleText(text, fragment!, fragmentOwner) is not { } restyledText)
                         {
                             return false;
                         }
@@ -1792,65 +1834,78 @@ public sealed partial class HtmlRenderer
                 }
             }
 
-            // the text in the new style: its color, and the lines if they are the element's own (as
-            // ResolveTextStyle has them), or null if they cannot be told
-            DrawTextCommand? RestyleText(DrawTextCommand text, IElement owner, (Dictionary<string, string> StyleMap, bool HasOwnDecorationsOnly) restyle)
+            // the text in the new style: its color, and the lines across it, or null if they cannot
+            // be told
+            DrawTextCommand? RestyleText(DrawTextCommand text, TextFragment fragment, IElement owner)
             {
-                var (styleMap, hasOwnDecorationsOnly) = restyle;
-                var color = ParseColor(styleMap.GetValueOrDefault("color"), text.Color);
-
-                if (!hasOwnDecorationsOnly)
+                if (GetColor(owner) is not { } color || GetTextLines(owner) is not { } lines)
                 {
-                    if (!text.Underline && !text.StrikeThrough && !text.Overline)
-                    {
-                        return text with { Color = color };
-                    }
-
-                    // lines of an ancestor (e.g. a link's underline across the text of a box in it),
-                    // which stay as they are (see TryRepaint): their color is that of the box
-                    // declaring the nearest of them, as it is styled now
-                    return GetAncestorDecorationColor(owner, color) is { } linesColor ? text with { Color = color, DecorationColor = linesColor } : null;
+                    return null;
                 }
 
-                var (underline, overline, strikeThrough) = ParseTextDecoration(styleMap, false, false, false);
-                var declares = HasOwnTextDecorationLines(styleMap);
-                return text with
+                if (!lines.Underline && !lines.Overline && !lines.StrikeThrough)
                 {
-                    Color = color,
-                    Underline = underline,
-                    Overline = overline,
-                    StrikeThrough = strikeThrough,
-                    DecorationColor = declares ? ParseColor(styleMap.TryGetValue("text-decoration-color", out var decorationColor) ? decorationColor : null, color) : text.DecorationColor,
-                    DecorationStyle = declares ? ParseTextDecorationStyle(styleMap, RenderTextDecorationStyle.Solid) : text.DecorationStyle,
-                    DecorationThickness = declares ? ParseLength(styleMap, "text-decoration-thickness", text.FontSize, float.NaN, allowAuto: true) : text.DecorationThickness,
-                };
-            }
+                    return text with { Color = color, Underline = false, Overline = false, StrikeThrough = false };
+                }
 
-            // the color of the lines across the text of the element (see ResolveTextStyle): of the
-            // nearest element declaring lines, its text-decoration-color or else its color
-            RenderColor? GetAncestorDecorationColor(IElement owner, RenderColor ownColor)
-            {
-                for (var current = owner; current is not null; current = current.ParentElement)
+                // the spaces at its edges, which the layout leaves out without lines to cross them
+                if (fragment.Decorated is { } decorated && StripSoftHyphens(decorated.Text) is var decoratedText && text.Text != decoratedText)
                 {
-                    if (!_context.StyleMapCache.TryGetValue(current, out var map))
+                    if (text.Text != StripSoftHyphens(fragment.Text))
                     {
                         return null;
                     }
 
-                    if (HasOwnTextDecorationLines(map))
-                    {
-                        var declaredColor = ReferenceEquals(current, owner) ? ownColor : GetColor(current);
-                        return declaredColor is { } value ? ParseColor(map.TryGetValue("text-decoration-color", out var decoration) ? decoration : null, value) : null;
-                    }
+                    text = text with { Text = decoratedText, X = text.X + decorated.X - fragment.X };
                 }
 
-                return null;
+                return text with
+                {
+                    Color = color,
+                    Underline = lines.Underline,
+                    Overline = lines.Overline,
+                    StrikeThrough = lines.StrikeThrough,
+                    DecorationColor = lines.Color,
+                    DecorationStyle = lines.Style,
+                    DecorationThickness = lines.Thickness,
+                };
+            }
+
+            // the lines across the text of the element as styled now, as ResolveTextStyle has them:
+            // looking as the nearest box declaring any says, from the styles of all boxes around it
+            TextLines? GetTextLines(IElement element)
+            {
+                if (!textLines.TryGetValue(element, out var lines))
+                {
+                    var inherited = HitTesting.GetParentBox(element) is { } parent ? GetTextLines(parent) : new TextLines();
+                    lines = inherited is { } around && _context.StyleMapCache.TryGetValue(element, out var map) ? Resolve(map, around) : null;
+                    textLines[element] = lines;
+                }
+
+                return lines;
+
+                TextLines? Resolve(Dictionary<string, string> map, TextLines around)
+                {
+                    var (underline, overline, strikeThrough) = ParseTextDecoration(map, around.Underline, around.Overline, around.StrikeThrough);
+
+                    if (!HasOwnTextDecorationLines(map))
+                    {
+                        return around with { Underline = underline, Overline = overline, StrikeThrough = strikeThrough };
+                    }
+
+                    return GetColor(element) is { } color
+                        ? new TextLines(underline, overline, strikeThrough,
+                            ParseColor(map.GetValueOrDefault("text-decoration-color"), color),
+                            ParseTextDecorationStyle(map, RenderTextDecorationStyle.Solid),
+                            ParseLength(map, "text-decoration-thickness", ParseLength(map, "font-size", 0f, 0f, allowAuto: false), float.NaN, allowAuto: true))
+                        : null;
+                }
             }
 
             // the color of the element as styled now, inherited unless its style map has one
             RenderColor? GetColor(IElement element)
             {
-                for (var current = element; current is not null; current = current.ParentElement)
+                for (var current = element; current is not null; current = HitTesting.GetParentBox(current))
                 {
                     if (!_context.StyleMapCache.TryGetValue(current, out var map))
                     {
@@ -1863,7 +1918,7 @@ public sealed partial class HtmlRenderer
                     }
                 }
 
-                return null;
+                return _context.TextColor;
             }
 
             // a box that is painted nowhere (e.g. in a trial only) is not known to look the same
@@ -1886,6 +1941,9 @@ public sealed partial class HtmlRenderer
 
             return true;
         }
+
+        // the lines across some text, and how they look
+        private readonly record struct TextLines(bool Underline, bool Overline, bool StrikeThrough, RenderColor Color, RenderTextDecorationStyle Style, float Thickness);
 
         // Makes the ranges of the boxes fit the commands once the given ones are replaced (a box
         // painted again may paint more or fewer of them); false if a replacement cuts a range.
@@ -1942,45 +2000,115 @@ public sealed partial class HtmlRenderer
             return true;
         }
 
+        /// <summary>
+        /// Gets where a box that isn't painted yet would paint: with the flow of its parent, or with
+        /// the one of the page for a child of the body (e.g. a tooltip), whose positioned boxes all
+        /// paint there unless it keeps them (see <see cref="PaintOrder"/>).
+        /// </summary>
+        private PaintLayer? FindPaintLayer(IElement root)
+        {
+            if (root.ParentElement is not { } parent || !ReferenceEquals(parent, _document.Body) || !_context.StyleMapCache.TryGetValue(parent, out var bodyStyle))
+            {
+                return _layers.GetValueOrDefault(root);
+            }
+
+            if (IsRaisedInFlow(bodyStyle))
+            {
+                return _layers.GetValueOrDefault(root) ?? _bodyLayer;
+            }
+
+            return !OpensScope(bodyStyle) && _context.StyleMapCache.TryGetValue(_document.DocumentElement, out var rootStyle) && !IsRaisedInFlow(rootStyle) && !OpensScope(rootStyle) ? _pageLayer : null;
+        }
+
+        // the properties that keep what a box contains together, with the values that don't
+        private static readonly (string Name, string Initial)[] s_scopeProperties =
+        [
+            ("transform", "none"), ("translate", "none"), ("rotate", "none"), ("scale", "none"), ("opacity", "1"), ("filter", "none"), ("backdrop-filter", "none"),
+            ("clip-path", "none"), ("mask-image", "none"), ("mix-blend-mode", "normal"), ("isolation", "auto"), ("position", "static"), ("float", "none"),
+            ("column-count", "auto"), ("column-width", "auto"), ("writing-mode", "horizontal-tb"),
+        ];
+
+        private static bool OpensScope(Dictionary<string, string> styleMap) => ShouldClipOverflow(styleMap) ||
+            s_scopeProperties.Any(property => styleMap.GetValueOrDefault(property.Name)?.Trim() is { Length: > 0 } value && !value.Equals(property.Initial, StringComparison.OrdinalIgnoreCase));
+
         // Where a box shown since the frame paints: among the children of its flow painted after
         // the in-flow content (by z-index, then document order), as they are now, else after the flow.
-        private int FindPaintPosition(DisplayList displayList, IElement root)
+        private int FindPaintPosition(DisplayList displayList, IElement root, IReadOnlyList<RenderCommand> shown)
         {
             var zIndex = _context.StyleMapCache.TryGetValue(root, out var styleMap) ? ParseZIndex(styleMap) : 0;
 
-            if (zIndex < 0 || !_layers.TryGetValue(root, out var layer))
+            if (zIndex < 0 || FindPaintLayer(root) is not { } layer)
             {
                 return -1;
             }
 
-            var end = -1;
+            layer.Raised.RemoveAll(raised => ReferenceEquals(raised.Element, root));
+            var starts = new Dictionary<RenderCommand, int>(ReferenceEqualityComparer.Instance) { [layer.End] = -1 };
+            var painted = new List<(RenderCommand First, int Count)>(layer.Raised.Count);
 
             foreach (var raised in layer.Raised)
             {
-                // laid out again since (or hidden) or as in the frame
+                // laid out again since (or hidden, or removed) or as in the frame
                 var (first, count) = _ranges.TryGetValue(raised.Element, out var range) ? range
-                    : _entries.ContainsKey(raised.Element) ? (null, 0)
+                    : _entries.ContainsKey(raised.Element) || HitTesting.GetOriginatingElement(raised.Element).GetRoot() is not (IDocument or IShadowRoot) ? (null!, 0)
                     : (raised.First, raised.Count);
 
-                if (first is null)
+                painted.Add((first, count));
+
+                if (first is not null)
+                {
+                    starts[first] = -1;
+                }
+            }
+
+            for (var index = 0; index < displayList.Commands.Count; index++)
+            {
+                if (starts.ContainsKey(displayList.Commands[index]))
+                {
+                    starts[displayList.Commands[index]] = index;
+                }
+            }
+
+            var position = -1;
+            var order = layer.Raised.Count;
+
+            for (var index = 0; index < layer.Raised.Count; index++)
+            {
+                var raised = layer.Raised[index];
+
+                if (painted[index].First is not { } first)
                 {
                     continue;
                 }
 
-                if (IndexOf(displayList, first) is not (>= 0 and var start))
+                if (starts[first] is not (>= 0 and var start))
                 {
                     return -1;
                 }
 
                 if (raised.ZIndex > zIndex || (raised.ZIndex == zIndex && root.CompareDocumentPosition(raised.Element).HasFlag(DocumentPositions.Following)))
                 {
-                    return start;
+                    position = start;
+                    order = index;
+                    break;
                 }
 
-                end = start + count;
+                position = start + painted[index].Count;
             }
 
-            return end >= 0 ? end : IndexOf(displayList, layer.End) is >= 0 and var last ? last + 1 : -1;
+            if (position < 0 && starts[layer.End] is >= 0 and var last)
+            {
+                position = last + 1;
+            }
+
+            // (what is around all of a page's boxes, e.g. its canvas, opens no scope)
+            if (position >= 0 && ReferenceEquals(layer, _pageLayer) && HasOpenScopeBefore(displayList, position))
+            {
+                return -1;
+            }
+
+            layer.Raised.Insert(order, new RaisedChild(root, zIndex, shown[0], shown.Count));
+            return position;
         }
 
         private static int IndexOf(DisplayList list, RenderCommand command)
@@ -2229,9 +2357,56 @@ public sealed partial class HtmlRenderer
             // frame by its background-position), which is looked at once the roots are known
             var restyledByAttribute = new List<IElement>();
             var unchanged = GetUnchangedAttributes(records);
+            var transient = GetTransientNodes(records);
+
+            // what rules style anew, as they are new themselves or ask for a class that changed
+            var restyledByRules = new RestyledElements(_document, _context.IsQuirksMode);
+            var classes = GetChangedClasses(records);
+            _takesStyleSheets = false;
+            _structuralChanges.Clear();
+
+            if (records.Any(record => IsStyleSheetChange(record) && !IsTransient(record, transient)))
+            {
+                if (!TryTakeStyleSheets(window, restyledByRules))
+                {
+                    return false;
+                }
+
+                _takesStyleSheets = true;
+            }
 
             foreach (var record in records)
             {
+                if (IsTransient(record, transient))
+                {
+                    continue;
+                }
+
+                // (with all changes of the attribute looked at once)
+                if (record is { Type: "attributes", AttributeName: "class", Target: IElement classified })
+                {
+                    ref var change = ref CollectionsMarshal.GetValueRefOrNullRef(classes.Elements, classified);
+                    change.IsTaken ??= TryRestyleByClass(classified, change.Before, (classes.Changed, classes.Removed), restyledByRules);
+
+                    if (change.IsTaken == true)
+                    {
+                        continue;
+                    }
+                }
+
+                if (TryAddOutOfFlow(window, record) is { } shown)
+                {
+                    foreach (var element in shown)
+                    {
+                        if (!AddRoot(element))
+                        {
+                            return false;
+                        }
+                    }
+
+                    continue;
+                }
+
                 if (TryRemoveOutOfFlow(record) || IsChangeOfNothingRendered(record) || TryKeepSvgContentChange(record) ||
                     unchanged is not null && record is { Type: "attributes", AttributeName: { } attribute } && unchanged.Contains((record.Target, attribute)) ||
                     IsInertAttributeChange(record))
@@ -2253,6 +2428,16 @@ public sealed partial class HtmlRenderer
                 {
                     return false;
                 }
+            }
+
+            if (classes.Changed.Count > 0)
+            {
+                UpdateRelationalMatches(classes.Changed);
+            }
+
+            foreach (var element in _structuralChanges)
+            {
+                restyledByRules.Elements[element] = true;
             }
 
             // the content of an SVG matched by a `:has()` around it (the elements inside are styled
@@ -2302,27 +2487,50 @@ public sealed partial class HtmlRenderer
                     }
                 }
 
+                foreach (var element in restyledByRules.LaidOut)
+                {
+                    if (!AddRoot(element))
+                    {
+                        return false;
+                    }
+                }
+
+                // an element the rules hide or show, or whose box changes, is laid out with what is in it
+                foreach (var (element, reachesDescendants) in restyledByRules.GetInOrder())
+                {
+                    if (!roots.Any(root => root.Contains(element)) && !TryRestyleElement(element, reachesDescendants))
+                    {
+                        return false;
+                    }
+                }
+
                 foreach (var (element, reachesDescendants) in restyled ?? new Dictionary<IElement, bool>())
                 {
-                    // what has no box (e.g. in a hidden menu) gets none by its own style: the ancestor
-                    // hiding it would have to change (which is restyled itself), only the children of a
-                    // box with `display: contents` have boxes; what is not rendered at all has none of
-                    // its own either (the content of an SVG is painted from the document)
-                    if (!_metrics.ContainsKey(element) && element is not AngleSharp.Svg.Dom.ISvgElement &&
-                        (!_pass.ComputedStyles.TryGetValue(element, out var computed) ||
-                        !string.Equals(computed.GetDisplay()?.Trim(), "contents", StringComparison.OrdinalIgnoreCase)))
-                    {
-                        continue;
-                    }
-
-                    // what left the document since is gone with its subtree; what only paints differently is painted again
-                    if (element.Owner == _document && _document.Contains(element) && !TryRepaint(window, element, reachesDescendants) && !AddRoot(element))
+                    if (!TryRestyleElement(element, reachesDescendants))
                     {
                         return false;
                     }
                 }
 
                 return true;
+
+                bool TryRestyleElement(IElement element, bool reachesDescendants)
+                {
+                    // what has no box (e.g. in a hidden menu) gets none by its own style, unless that
+                    // hides it (e.g. the menu, shown by the state of a sibling): the ancestor hiding
+                    // it would have to change (which is restyled itself), only the children of a
+                    // box with `display: contents` have boxes; what is not rendered at all has none of
+                    // its own either (the content of an SVG is painted from the document)
+                    if (!_metrics.ContainsKey(element) && element is not AngleSharp.Svg.Dom.ISvgElement &&
+                        (!_pass.ComputedStyles.TryGetValue(element, out var computed) ||
+                        computed.GetDisplay()?.Trim().ToLowerInvariant() is not ("contents" or "none")))
+                    {
+                        return true;
+                    }
+
+                    // what left the document since is gone with its subtree; what only paints differently is painted again
+                    return element.Owner != _document || !_document.Contains(element) || TryRepaint(window, element, reachesDescendants) || AddRoot(element);
+                }
             }
 
             bool AddRoot(IElement changed)
@@ -2391,6 +2599,56 @@ public sealed partial class HtmlRenderer
             return true;
         }
 
+        /// <summary>
+        /// Gets the boxes a script added to the body, if they are out of the flow (or not rendered
+        /// yet), e.g. a tooltip, a dialog or the preview of a link: they change nothing of the boxes
+        /// of the page, unless a selector matching by the siblings of an element applies.
+        /// </summary>
+        /// <returns>The elements to lay out on their own, or null if it is another change.</returns>
+        private List<IElement>? TryAddOutOfFlow(IWindow window, IMutationRecord record)
+        {
+            if (record.Type != "childList" || record.Target is not IElement parent || !ReferenceEquals(parent, _document.Body) || record.Removed is { Length: > 0 } ||
+                record.Added is not { Length: > 0 } added || ChangesStyleSheets(record) || _context.StyleCollection is not { } styles ||
+                !_pass.Nodes.TryGetValue(parent, out var parentNode) || !_containers.TryGetValue(parent, out var container))
+            {
+                return null;
+            }
+
+            var entries = new List<LayoutEntry>();
+
+            foreach (var node in added)
+            {
+                if (node is IComment)
+                {
+                    continue;
+                }
+
+                // (one that was in the page is moved, and one added may be somewhere else since)
+                if (node is not IElement element || element is AngleSharp.Svg.Dom.ISvgElement || !ReferenceEquals(element.ParentElement, parent) ||
+                    element.DescendantsAndSelf<IElement>().Any(_metrics.ContainsKey) ||
+                    window.RenderPartial(element, parentNode, styles) is not { } rendered ||
+                    (GeneratesBoxes(rendered) && rendered.ComputedStyle.GetPropertyValue("position")?.Trim().ToLowerInvariant() is not ("absolute" or "fixed")))
+                {
+                    return null;
+                }
+
+                // as a child that wasn't rendered in the layout (see FindLayoutRoot)
+                entries.Add(CreateEntry(rendered, parent, container));
+            }
+
+            if (!KeepsRelationalMatches(parent) || !TryFindStructuralChanges(record, parent, []))
+            {
+                return null;
+            }
+
+            foreach (var entry in entries)
+            {
+                _entries[entry.Node.Ref] = entry;
+            }
+
+            return entries.ConvertAll(static entry => entry.Node.Ref);
+        }
+
         // An out-of-flow box (or one without a box) removed from its parent changes nothing of the
         // boxes around it (e.g. a coin of a game, of hundreds of sprites in the same parent), unless
         // a selector matching by the siblings of an element applies: its commands are taken out.
@@ -2408,7 +2666,8 @@ public sealed partial class HtmlRenderer
             {
                 switch (node)
                 {
-                    case IElement element when element.Parent is null && IsRemovableOutOfFlow(element):
+                    // (or put at the end of the body again, which adds it by another record)
+                    case IElement element when (element.Parent is null || ReferenceEquals(element.Parent, _document.Body)) && IsRemovableOutOfFlow(element):
                         elements.Add(element);
                         break;
                     case IText text when string.IsNullOrWhiteSpace(text.Data):
@@ -2419,7 +2678,7 @@ public sealed partial class HtmlRenderer
                 }
             }
 
-            if (!KeepsRelationalMatches(parent) || !KeepsStructuralMatches(parent, elements))
+            if (!KeepsRelationalMatches(parent) || !TryFindStructuralChanges(record, parent, elements))
             {
                 return false;
             }
@@ -2877,7 +3136,10 @@ public sealed partial class HtmlRenderer
             }
         }
 
-        private static bool ChangesStyleSheets(IMutationRecord record)
+        // (unless their rules are taken in by the update already)
+        private bool ChangesStyleSheets(IMutationRecord record) => !_takesStyleSheets && IsStyleSheetChange(record);
+
+        private static bool IsStyleSheetChange(IMutationRecord record)
         {
             return IsSheetOwner(record.Target as IElement) || IsSheetOwner(record.Target.Parent as IElement) ||
                 ContainsSheetOwner(record.Added) || ContainsSheetOwner(record.Removed);
@@ -2966,7 +3228,7 @@ public sealed partial class HtmlRenderer
         }
 
         private static bool IsUnrenderedKind(IElement element) =>
-            element.LocalName is "head" or "script" or "template" or "meta" or "title" or "base" && element.NamespaceUri == NamespaceNames.HtmlUri;
+            element.LocalName is "head" or "script" or "template" or "meta" or "title" or "base" or "style" or "link" && element.NamespaceUri == NamespaceNames.HtmlUri;
 
         // e.g. scripts inserted into the body (only the siblings they have may match otherwise now)
         private bool AddsOrRemovesUnrenderedOnly(IMutationRecord record, IElement parent)
@@ -2978,7 +3240,7 @@ public sealed partial class HtmlRenderer
                 return false;
             }
 
-            return KeepsRelationalMatches(parent) && KeepsStructuralMatches(parent, record.Removed?.OfType<IElement>().ToList() ?? []);
+            return KeepsRelationalMatches(parent) && TryFindStructuralChanges(record, parent, record.Removed?.OfType<IElement>().ToList() ?? []);
         }
 
         /// <summary>
@@ -3009,7 +3271,7 @@ public sealed partial class HtmlRenderer
         /// Gets what a change of the given state (a pseudo-class like hover) of the element does to
         /// the styles of the document (see <see cref="SiblingSelectors.GetStateEffect"/>).
         /// </summary>
-        public StateEffect GetStateEffect(IElement element, string pseudoClass)
+        public StateEffect GetStateEffect(IElement element, string pseudoClass, List<(IElement Element, bool ReachesDescendants)>? siblings = null)
         {
             // the rules of shadow trees are not looked into: what they may style in the state (an
             // element of the tree or its host, also from outside by `::part()`) is laid out again
@@ -3019,7 +3281,7 @@ public sealed partial class HtmlRenderer
                 return StateEffect.Unconfined;
             }
 
-            return GetSiblingSelectors().GetStateEffect(element, pseudoClass);
+            return GetSiblingSelectors().GetStateEffect(element, pseudoClass, siblings);
         }
 
         // if a style rule of the tree (or one of a shadow tree in it, for parts) refers to the state
@@ -3170,17 +3432,20 @@ public sealed partial class HtmlRenderer
                     container.Node.Children.OfType<ElementRenderNode>().FirstOrDefault(child => child.Ref == current) is { } node &&
                     !GeneratesBoxes(node))
                 {
-                    // as laid out from the inline content of the block, as most of them are
-                    _entries[current] = new LayoutEntry(node, container.ContentX, container.ContentY, container.ContentWidth, container.ContentY, false,
-                        container.TextStyle, container.MaxY, container.ContentHeight, container.PositionedContainingX, container.PositionedContainingY,
-                        container.PositionedContainingWidth, container.PositionedContainingHeight,
-                        float.IsNaN(container.PositionedContainingHeight) ? parent : null, HasBox: false, HasStaticPosition: false);
+                    _entries[current] = CreateEntry(node, parent, container);
                     return current;
                 }
             }
 
             return null;
         }
+
+        // the entry of a child without a box, as laid out from the inline content of the block, as most of them are
+        private static LayoutEntry CreateEntry(ElementRenderNode node, IElement parent, ContainerEntry container) =>
+            new(node, container.ContentX, container.ContentY, container.ContentWidth, container.ContentY, false,
+                container.TextStyle, container.MaxY, container.ContentHeight, container.PositionedContainingX, container.PositionedContainingY,
+                container.PositionedContainingWidth, container.PositionedContainingHeight,
+                float.IsNaN(container.PositionedContainingHeight) ? parent : null, HasBox: false, HasStaticPosition: false);
 
         // Lays out a root again on its own. An in-flow block has to come out as it was (its box,
         // and what it leaves for the boxes after it), else (or when a box enters the flow) the
@@ -3220,6 +3485,7 @@ public sealed partial class HtmlRenderer
             (float PercentageBase, IntrinsicWidths Widths)? contentWidths = _pass.ContentWidths.TryGetValue(root, out var readContent) ? readContent : null;
 
             // what the display list shows of it, before it is forgotten
+            var raisedBefore = _context.StyleMapCache.TryGetValue(root, out var styleBefore) && IsRaisedInFlow(styleBefore) ? ParseZIndex(styleBefore) : (int?)null;
             var hadBox = _rendered.TryGetValue(root, out var rendered) ? rendered.Before : entry.HasBox;
             (RenderCommand First, int Count)? before = _ranges.TryGetValue(root, out var range) ? range : null;
 
@@ -3239,8 +3505,16 @@ public sealed partial class HtmlRenderer
 
             // a positioned box shown now paints with the flow around its parent, unless that is
             // positioned itself (see PaintOrder), which only a layout of that flow knows
-            if (before is null && GeneratesBoxes(node) && IsRaisedInFlow(styleMap) &&
+            if (before is null && GeneratesBoxes(node) && IsRaisedInFlow(styleMap) && FindPaintLayer(root) is null &&
                 (root.ParentElement is not { } parentElement || !_context.StyleMapCache.TryGetValue(parentElement, out var parentStyle) || !IsRaisedInFlow(parentStyle)))
+            {
+                return false;
+            }
+
+            // a box given another z-index (or positioned since) paints elsewhere than it did
+            var isReordered = before is not null && GeneratesBoxes(node) && raisedBefore != (IsRaisedInFlow(styleMap) ? ParseZIndex(styleMap) : null);
+
+            if (isReordered && (raisedBefore is not >= 0 || !IsRaisedInFlow(styleMap) || ParseZIndex(styleMap) < 0 || FindPaintLayer(root) is null))
             {
                 return false;
             }
@@ -3435,6 +3709,13 @@ public sealed partial class HtmlRenderer
             _pass.Metrics.HitTesting += RenderMetricsRecorder.Since(hitTestingStart);
 
             _rendered[root] = (hadBox, GeneratesBoxes(node));
+
+            if (isReordered)
+            {
+                _relayouts.Add((root, before, []));
+                before = null;
+            }
+
             _relayouts.Add((root, before, displayList.Commands.ToList()));
 
             return true;
@@ -3457,7 +3738,7 @@ public sealed partial class HtmlRenderer
                 var styleMap = GetOrCreateStyleMap(_context, node.Ref, node.ComputedStyle);
                 var properties = ReadGridItemProperties(styleMap);
                 return properties.Count == grid.Properties.Count && properties.All(property => grid.Properties.GetValueOrDefault(property.Key) == property.Value) &&
-                    (float.IsNaN(grid.MeasuredHeight) || MeasureGridItemHeight(node, grid.AreaWidth, entry.TextStyle, _context, grid.MaxY) == grid.MeasuredHeight);
+                    (float.IsNaN(grid.MeasuredHeight) || Math.Abs(MeasureGridItemHeight(node, grid.AreaWidth, entry.TextStyle, _context, grid.MaxY) - grid.MeasuredHeight) <= GridRowTolerance);
             }
 
             if (item.Flex is not { } flex)
@@ -3568,7 +3849,7 @@ public sealed partial class HtmlRenderer
 
         private static bool IsPlacedByInsets(Dictionary<string, string> styleMap)
         {
-            return string.Equals(GetPosition(styleMap), "absolute", StringComparison.OrdinalIgnoreCase) &&
+            return IsOutOfFlowPositioned(styleMap) &&
                 (IsSet("top") || IsSet("bottom")) && (IsSet("left") || IsSet("right"));
 
             bool IsSet(string inset) => styleMap.TryGetValue(inset, out var value) && !string.IsNullOrWhiteSpace(value) &&
@@ -3845,7 +4126,7 @@ public sealed partial class HtmlRenderer
         }
 
         // the compound without its pseudo-classes and pseudo-elements, which matches at least what it does
-        private static string StripPseudo(string compound)
+        internal static string StripPseudo(string compound)
         {
             var result = new System.Text.StringBuilder();
             var depth = 0;
@@ -4080,9 +4361,11 @@ public sealed partial class HtmlRenderer
         /// Gets what a change of the given state (a pseudo-class like hover or focus) of the element
         /// does: nothing, if no selector refers to it for an element like this one; else the styles of
         /// the element and its descendants may change (confined), or those of other elements too, e.g.
-        /// with <c>:hover + .tip</c> or <c>:has(:hover)</c>.
+        /// with <c>:has(:hover)</c>. The siblings that are styled with it, e.g. by <c>:hover + .tip</c>,
+        /// are added to the given list (with if their descendants may be, too); without a list they
+        /// are other elements.
         /// </summary>
-        public StateEffect GetStateEffect(IElement element, string pseudoClass)
+        public StateEffect GetStateEffect(IElement element, string pseudoClass, List<(IElement Element, bool ReachesDescendants)>? siblings = null)
         {
             var effect = StateEffect.None;
 
@@ -4092,6 +4375,30 @@ public sealed partial class HtmlRenderer
                 {
                     if (compound.Matches(element))
                     {
+                        if (compound.Siblings is { } target)
+                        {
+                            var distance = 0;
+
+                            for (var sibling = element.NextElementSibling; sibling is not null && (target.Distance == 0 || distance < target.Distance); sibling = sibling.NextElementSibling)
+                            {
+                                distance++;
+
+                                if ((target.Distance != 0 && distance != target.Distance) || !target.Compound.Matches(sibling))
+                                {
+                                    continue;
+                                }
+
+                                if (siblings is null)
+                                {
+                                    return StateEffect.Unconfined;
+                                }
+
+                                siblings.Add((sibling, target.Compound.ReachesDescendants));
+                            }
+
+                            continue;
+                        }
+
                         if (!compound.IsConfined)
                         {
                             // e.g. `summary:has(a:hover)`, and hovering a link outside of a summary
@@ -4318,6 +4625,9 @@ public sealed partial class HtmlRenderer
             "placeholder-shown", "valid", "invalid", "user-valid", "user-invalid", "autofill", "default",
         ];
 
+        /// <summary>Gets if the text (the name of a pseudo-class, or a selector) mentions a state that changes without the DOM.</summary>
+        internal static bool MentionsState(string text) => text.Length > 0 && s_pseudoClasses.Any(name => text == name || text.Contains(":" + name, StringComparison.OrdinalIgnoreCase));
+
         private static readonly string[] s_legacyPseudoElements = [":before", ":after", ":first-line", ":first-letter"];
 
         // the text of the compound, the selector up to it (if more), and that without the state (see Matches)
@@ -4335,6 +4645,13 @@ public sealed partial class HtmlRenderer
         public string PseudoClass { get; }
 
         public bool IsConfined { get; }
+
+        /// <summary>
+        /// Gets the siblings following the element in the state that are styled with it (they or
+        /// what is in them), if it is not confined just for that: those matching the compound, at
+        /// the distance given (e.g. 1 for <c>:hover + .tip</c>), or at any if that is 0.
+        /// </summary>
+        public (StateCompound Compound, int Distance)? Siblings { get; private set; }
 
         /// <summary>Gets if the compound with the state is the subject of the selector (the element styled).</summary>
         public bool IsSubject { get; private set; }
@@ -4494,7 +4811,7 @@ public sealed partial class HtmlRenderer
             {
                 if (selector.IndexOf(pseudoClass, StringComparison.OrdinalIgnoreCase) >= 0)
                 {
-                    Analyze(selector, pseudoClass, '\0', null, isRelational: false, isOuterSubject: true, ref result);
+                    Analyze(selector, pseudoClass, default, null, isRelational: false, isOuterSubject: true, ref result);
                 }
             }
 
@@ -4502,6 +4819,11 @@ public sealed partial class HtmlRenderer
             {
                 compound.Source = selector;
                 compound.Rule = rule;
+
+                if (compound.Siblings is { Compound: var sibling })
+                {
+                    sibling.Rule = rule;
+                }
             }
 
             return result;
@@ -4515,12 +4837,12 @@ public sealed partial class HtmlRenderer
         /// </summary>
         /// <param name="list">The selector list, e.g. the arguments of <c>:is()</c>.</param>
         /// <param name="pseudoClass">The pseudo-class.</param>
-        /// <param name="following">The combinator following the compound around the list, if any.</param>
+        /// <param name="following">The combinator following the compound around the list, if any, with the siblings it leads to.</param>
         /// <param name="around">The compound around the list, whose keys the subjects of the list have, too.</param>
         /// <param name="isRelational">If the list is in the argument of <c>:has()</c>.</param>
         /// <param name="result">The compounds found.</param>
         /// <param name="isOuterSubject">If the compound around the list is the subject of the selector.</param>
-        private static void Analyze(string list, string pseudoClass, char following, string? around, bool isRelational, bool isOuterSubject, ref List<StateCompound>? result)
+        private static void Analyze(string list, string pseudoClass, (char Combinator, (StateCompound, int)? Siblings) following, string? around, bool isRelational, bool isOuterSubject, ref List<StateCompound>? result)
         {
             foreach (var complex in SplitTopLevel(list))
             {
@@ -4530,12 +4852,14 @@ public sealed partial class HtmlRenderer
                 {
                     var (text, combinator) = compounds[i];
                     var isSubject = i == compounds.Count - 1;
-                    var next = isSubject ? following : combinator;
+                    var next = isSubject ? following : (Combinator: combinator, Siblings: combinator is '+' or '~' && !isRelational ? FindSiblings(i) : null);
+                    var isConfined = !isRelational && next.Combinator is not '+' and not '~';
 
                     if (HasOwnPseudoClass(text, pseudoClass))
                     {
-                        var compound = Create(pseudoClass, text, !isRelational && next is not '+' and not '~');
+                        var compound = Create(pseudoClass, text, isConfined);
                         compound.IsSubject = isSubject && isOuterSubject;
+                        compound.Siblings = isRelational ? null : next.Siblings;
 
                         // the element has to match what is before it, too (`.menu li:hover a`), unless
                         // that is relative to the element of a `:has()`
@@ -4571,7 +4895,7 @@ public sealed partial class HtmlRenderer
                         else if (name is "has")
                         {
                             var first = result?.Count ?? 0;
-                            Analyze(arguments, pseudoClass, '\0', null, isRelational: true, isOuterSubject: false, ref result);
+                            Analyze(arguments, pseudoClass, default, null, isRelational: true, isOuterSubject: false, ref result);
 
                             // an element in the state below the compound only styles one of its
                             // ancestors anew, unless the argument refers to a sibling (e.g. `:has(+ a)`,
@@ -4589,8 +4913,9 @@ public sealed partial class HtmlRenderer
                         else
                         {
                             // e.g. :not(:hover): the element itself, by the keys of the compound only
-                            var compound = Create(pseudoClass, text, !isRelational && next is not '+' and not '~');
+                            var compound = Create(pseudoClass, text, isConfined);
                             compound.IsSubject = isSubject && isOuterSubject;
+                            compound.Siblings = isRelational ? null : next.Siblings;
 
                             if (isSubject && around is not null)
                             {
@@ -4607,6 +4932,29 @@ public sealed partial class HtmlRenderer
                             (result ??= []).Add(compound);
                         }
                     }
+                }
+
+                // where the sibling combinators from the compound on lead to, e.g. to the second
+                // sibling for `:hover + .a + .b i`; what follows then is in there
+                (StateCompound, int)? FindSiblings(int index)
+                {
+                    var distance = 0;
+                    var isAnywhere = false;
+
+                    for (; compounds[index].Combinator is '+' or '~' && index + 1 < compounds.Count; index++)
+                    {
+                        distance++;
+                        isAnywhere |= compounds[index].Combinator == '~';
+                    }
+
+                    if (index == compounds.Count - 1 && following.Combinator is '+' or '~')
+                    {
+                        return following.Siblings is var (outer, outerDistance) ? (outer, isAnywhere || outerDistance == 0 ? 0 : distance + outerDistance) : null;
+                    }
+
+                    var target = Create(pseudoClass, compounds[index].Text, isConfined: true);
+                    target.IsSubject = index == compounds.Count - 1 && isOuterSubject;
+                    return (target, isAnywhere ? 0 : distance);
                 }
             }
         }
@@ -4644,7 +4992,7 @@ public sealed partial class HtmlRenderer
         }
 
         // the functional pseudo-classes of the compound with their arguments, e.g. ("is", ".a, .b")
-        private static IEnumerable<(string Name, string Arguments)> GetFunctions(string compound)
+        internal static IEnumerable<(string Name, string Arguments)> GetFunctions(string compound)
         {
             for (var i = 0; i < compound.Length; i++)
             {
@@ -4705,7 +5053,7 @@ public sealed partial class HtmlRenderer
         }
 
         // the selectors of a list (split at the commas outside of any parentheses, brackets or strings)
-        private static List<string> SplitTopLevel(string selector)
+        internal static List<string> SplitTopLevel(string selector)
         {
             var parts = new List<string>();
             var depth = 0;
@@ -4748,7 +5096,7 @@ public sealed partial class HtmlRenderer
         }
 
         // the compounds of a complex selector with the combinator following each ('\0' for the subject)
-        private static List<(string Text, char Combinator)> SplitComplex(string complex)
+        internal static List<(string Text, char Combinator)> SplitComplex(string complex)
         {
             var compounds = new List<(string, char)>();
             var current = new StringBuilder();

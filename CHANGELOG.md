@@ -2,6 +2,12 @@
 
 Released on tbd.
 
+- Improved performance of hovering, selecting text and painting on large pages
+- Improved performance of grid layouts whose items size their rows
+- Improved updates for style sheets, classes and boxes added by scripts, which no longer need a full layout in many cases
+- Fixed animations of removed elements requesting frames forever
+- Fixed paint order of a shown box given another `z-index` in an updated frame
+- Fixed position of boxes shown later in a flex or grid container that is not positioned
 - Improved the performance of PNG encoding, which makes `RenderToPng` about twice as fast
 - Fixed table cells with a height smaller than their content not expanding to fit it (#70)
 - Fixed a table that does not fit beside a float being placed there anyway, sticking out of its container, instead of below the float (#69)

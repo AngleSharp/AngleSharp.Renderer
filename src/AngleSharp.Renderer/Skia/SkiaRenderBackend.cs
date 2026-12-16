@@ -99,7 +99,9 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
     /// Draws the commands, with each layer (of a filter, an opacity or a blend mode) as large as
     /// what is drawn into it: a layer without bounds covers the whole canvas, so a blurred box far
     /// below the viewport (e.g. the glows of a long page) was blurred across all of it, in every
-    /// frame; a layer whose content is outside of the canvas is not drawn at all.
+    /// frame. What is outside of the canvas, with all of its layer, is not drawn at all: most of a
+    /// long page is, and setting up its text and images for Skia to find that out took several
+    /// times as long as drawing the part in view.
     /// </summary>
     private static void DrawCommands(SKCanvas canvas, IReadOnlyList<RenderCommand> commands, FontFaceSet fonts, DrawState state)
     {
@@ -125,6 +127,25 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
                     PushLayer(canvas, command, content);
                     continue;
                 }
+            }
+            else if (command is PushMaskCommand mask)
+            {
+                // the scope only leaves what its layers cover
+                var bounds = GetMaskBounds(mask);
+
+                if (canvas.QuickReject(bounds))
+                {
+                    i = FindMaskEnd(commands, i);
+                    continue;
+                }
+
+                canvas.SaveLayer(bounds, null);
+                state.Masks.Push(mask);
+                continue;
+            }
+            else if (GetDrawnBounds(command) is { } drawn && canvas.QuickReject(Inflate(drawn, GetCullingMargin(command))))
+            {
+                continue;
             }
 
             DrawCommand(canvas, command, fonts, state);
@@ -190,51 +211,12 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
                     matrix = saved.Count > 0 ? saved.Pop() : SKMatrix.Identity;
                     break;
                 case PushClipCommand or PushClipShapeCommand or PopClipCommand or PushMaskCommand or PopMaskCommand or
-                    PushViewportAnchorCommand or PopViewportAnchorCommand or PaintAnchorCommand or PaintAnchorEndCommand or
+                    PushViewportAnchorCommand or PopViewportAnchorCommand or PaintAnchorCommand or PaintAnchorEndCommand or InlinePaintAnchorCommand or
                     PushTextFragmentCommand or PopTextFragmentCommand:
                     // a clip only makes it smaller, a mask is drawn within what it masks
                     break;
-                case FillRectCommand fill:
-                    Add(ToRect(fill.Rect));
-                    break;
-                case FillRingCommand ring:
-                    Add(ToRect(ring.Outer));
-                    break;
-                case StrokeRoundedRectCommand stroke:
-                    Add(Inflate(ToRect(stroke.Rect), stroke.StrokeWidth));
-                    break;
-                case DrawImageCommand image:
-                    Add(ToRect(image.Rect));
-                    break;
-                case DrawBorderImageCommand borderImage:
-                    Add(ToRect(borderImage.Area));
-                    break;
-                case DrawBackdropFilterCommand backdrop:
-                    Add(ToRect(backdrop.Rect));
-                    break;
-                case DrawSubframeCommand subframe:
-                    Add(ToRect(subframe.Viewport));
-                    break;
-                case DrawBoxShadowCommand { Shadow: var shadow } boxShadow:
-                    var shadowRect = ToRect(boxShadow.BorderBoxRect);
-
-                    if (!shadow.Inset)
-                    {
-                        shadowRect.Offset(shadow.OffsetX, shadow.OffsetY);
-                        shadowRect = Inflate(shadowRect, Math.Max(0f, shadow.SpreadRadius) + (Math.Max(0f, shadow.BlurRadius) * 1.5f));
-                        shadowRect.Union(ToRect(boxShadow.BorderBoxRect));
-                    }
-
-                    Add(shadowRect);
-                    break;
-                case DrawTextCommand text:
-                    Add(EstimateText(text.Text, text.X, text.Y, text.FontSize, text.LetterSpacing, 0f));
-                    break;
-                case DrawTextShadowCommand shadowText:
-                    Add(EstimateText(shadowText.Text, shadowText.X, shadowText.Y, shadowText.FontSize, shadowText.LetterSpacing, shadowText.BlurRadius * 1.5f));
-                    break;
                 default:
-                    isKnown = false;
+                    Add(GetDrawnBounds(commands[i]));
                     break;
             }
         }
@@ -261,10 +243,48 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
                 bounds.Union(mapped);
             }
         }
+    }
 
-        static SKRect ToRect(RenderRect rect) => new(rect.X, rect.Y, rect.X + rect.Width, rect.Y + rect.Height);
+    /// <summary>
+    /// Gets the bounds of what the command draws, in the space it is drawn in (a superset); null
+    /// if it draws nothing, or somewhere that is not known here.
+    /// </summary>
+    private static SKRect? GetDrawnBounds(RenderCommand command)
+    {
+        switch (command)
+        {
+            case DrawTextCommand text:
+                return EstimateText(text.Text, text.X, text.Y, text.FontSize, text.LetterSpacing, 0f);
+            case FillRectCommand fill:
+                return ToSkRect(fill.Rect);
+            case FillRingCommand ring:
+                return ToSkRect(ring.Outer);
+            case StrokeRoundedRectCommand stroke:
+                return Inflate(ToSkRect(stroke.Rect), stroke.StrokeWidth);
+            case DrawImageCommand image:
+                return ToSkRect(image.Rect);
+            case DrawBorderImageCommand borderImage:
+                return ToSkRect(borderImage.Area);
+            case DrawBackdropFilterCommand backdrop:
+                return ToSkRect(backdrop.Rect);
+            case DrawSubframeCommand subframe:
+                return ToSkRect(subframe.Viewport);
+            case DrawBoxShadowCommand { Shadow: var shadow } boxShadow:
+                var shadowRect = ToSkRect(boxShadow.BorderBoxRect);
 
-        static SKRect Inflate(SKRect rect, float amount) => new(rect.Left - amount, rect.Top - amount, rect.Right + amount, rect.Bottom + amount);
+                if (!shadow.Inset)
+                {
+                    shadowRect.Offset(shadow.OffsetX, shadow.OffsetY);
+                    shadowRect = Inflate(shadowRect, Math.Max(0f, shadow.SpreadRadius) + (Math.Max(0f, shadow.BlurRadius) * 1.5f));
+                    shadowRect.Union(ToSkRect(boxShadow.BorderBoxRect));
+                }
+
+                return shadowRect;
+            case DrawTextShadowCommand shadowText:
+                return EstimateText(shadowText.Text, shadowText.X, shadowText.Y, shadowText.FontSize, shadowText.LetterSpacing, shadowText.BlurRadius * 1.5f);
+            default:
+                return null;
+        }
 
         // a generous box of a run of text at its baseline (its glyphs are not measured here)
         static SKRect EstimateText(string text, float x, float y, float fontSize, float letterSpacing, float extra)
@@ -272,6 +292,61 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
             var width = (text.Length * ((fontSize * 1.5f) + Math.Abs(letterSpacing))) + fontSize;
             return new SKRect(x - fontSize - width - extra, y - (fontSize * 2f) - extra, x + width + extra, y + fontSize + extra);
         }
+    }
+
+    // What the bounds of a command may miss, for leaving out only what surely does not show:
+    // antialiased edges, and glyphs or decorations reaching far out of their line.
+    private static float GetCullingMargin(RenderCommand command) => command switch
+    {
+        DrawTextCommand text => 2f + (2f * text.FontSize) +
+            (float.IsNaN(text.DecorationThickness) ? 0f : 4f * text.DecorationThickness) +
+            (float.IsNaN(text.DecorationFontSize) ? 0f : 2f * text.DecorationFontSize),
+        DrawTextShadowCommand shadow => 2f + (2f * shadow.FontSize) + (2f * shadow.BlurRadius),
+        DrawBoxShadowCommand { Shadow: var shadow } => 2f + (2f * shadow.BlurRadius),
+        _ => 2f,
+    };
+
+    private static SKRect Inflate(SKRect rect, float amount) => new(rect.Left - amount, rect.Top - amount, rect.Right + amount, rect.Bottom + amount);
+
+    // the mask hides everything outside of the areas of its layers
+    private static SKRect GetMaskBounds(PushMaskCommand command)
+    {
+        var bounds = SKRect.Empty;
+
+        foreach (var layer in command.Layers)
+        {
+            var area = ToSkRect(layer.Area);
+
+            if (bounds.IsEmpty)
+            {
+                bounds = area;
+            }
+            else
+            {
+                bounds.Union(area);
+            }
+        }
+
+        return Inflate(bounds, 2f);
+    }
+
+    private static int FindMaskEnd(IReadOnlyList<RenderCommand> commands, int start)
+    {
+        var depth = 0;
+
+        for (var i = start; i < commands.Count; i++)
+        {
+            if (commands[i] is PushMaskCommand)
+            {
+                depth++;
+            }
+            else if (commands[i] is PopMaskCommand && --depth == 0)
+            {
+                return i;
+            }
+        }
+
+        return commands.Count - 1;
     }
 
     /// <summary>
@@ -325,10 +400,6 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
                 break;
             case DrawBackdropFilterCommand backdropFilter:
                 DrawBackdropFilter(canvas, state.Surface, backdropFilter);
-                break;
-            case PushMaskCommand pushMask:
-                canvas.SaveLayer();
-                state.Masks.Push(pushMask);
                 break;
             case PopMaskCommand:
                 ApplyMask(canvas, state.Masks.Pop(), fonts);

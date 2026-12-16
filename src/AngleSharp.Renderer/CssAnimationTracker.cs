@@ -385,6 +385,30 @@ internal sealed class CssAnimationTracker
         _lastObservedClockMs.Remove(key);
     }
 
+    /// <summary>
+    /// Cancels the animations of the elements that are not rendered anymore (`display: none` on
+    /// them or around them), which starts them anew once they are rendered again. Their styles
+    /// are not looked at by a layout, so nothing else tells.
+    /// </summary>
+    /// <param name="isRendered">If the element is rendered, as of the last layout.</param>
+    public void CancelUnrendered(Func<IElement, bool> isRendered)
+    {
+        foreach (var (element, names) in _trackedNames.ToArray())
+        {
+            if (!isRendered(element))
+            {
+                foreach (var name in names)
+                {
+                    Forget(element, name, cancelled: true);
+                }
+
+                _trackedNames.Remove(element);
+            }
+        }
+
+        _playingPseudoAnimations.RemoveWhere(key => GetHost((IPseudoElement)key.Element) is { } host && !isRendered(host));
+    }
+
     private void ForgetDisconnectedElements()
     {
         if (_trackedPseudoElements.Count > 0)

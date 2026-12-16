@@ -4,6 +4,7 @@ using AngleSharp;
 using AngleSharp.Css;
 using AngleSharp.Dom;
 using AngleSharp.Html.Dom;
+using AngleSharp.Renderer.Rendering;
 
 /// <summary>
 /// A change of an element's state that the DOM does not see (hover, focus) only styles and lays
@@ -144,7 +145,160 @@ public sealed class StateInvalidationTests
     }
 
     [Theory]
-    [InlineData(".card:hover + .card { color: rgb(200, 0, 0); }")]
+    // the lines of a link are painted across the text of everything in it
+    [InlineData("a { text-decoration: none; } a:hover { text-decoration: underline; }")]
+    [InlineData("a { text-decoration: underline; } a:hover { text-decoration: none; }")]
+    [InlineData("a { text-decoration: none; } a:hover { text-decoration: underline; color: rgb(200, 0, 0); }")]
+    [InlineData("a { text-decoration: none; } a:hover { text-decoration-line: line-through; text-decoration-style: wavy; text-decoration-color: rgb(0, 200, 0); text-decoration-thickness: 2px; } i { font-size: 30px; }")]
+    [InlineData("a { text-decoration: none; } a:hover { text-decoration: underline; } i { text-decoration: none; }")]
+    [InlineData("a { text-decoration: none; } a:hover { text-decoration: underline; } i { text-decoration: overline; color: rgb(0, 200, 0); }")]
+    [InlineData(".card { text-decoration: overline; } a { text-decoration: none; } a:hover { text-decoration: underline; }")]
+    [InlineData("a { text-decoration: none; } a:hover { text-decoration: underline; } .card { width: 80px; }")]
+    [InlineData("a { text-decoration: none; } a:hover { text-decoration: underline; } .card { width: 80px; text-align: justify; }")]
+    [InlineData("a { text-decoration: none; } a:hover { text-decoration: underline; } .card { word-spacing: 4px; }")]
+    [InlineData("a { text-decoration: none; } a:hover { text-decoration: underline; } .card { direction: rtl; }")]
+    [InlineData("a { text-decoration: none; } a:hover { text-decoration: underline; } i { display: inline-block; padding: 2px; }")]
+    public async Task HoveringALinkRepaintsTheLinesAcrossTheElementsInIt(string rule)
+    {
+        var (document, harness) = await OpenAsync(rule, $"""<div class="card">Text <a id="link" href="#">See <i>this fi</i> other <b>one</b> <img src="{Pixel}" width="10" height="10"> here </a> and more</div>""");
+        var before = harness.PrepareFrame();
+
+        AssertIsRepainted(harness, before, document.GetElementById("link"));
+    }
+
+    [Theory]
+    [InlineData("::after { content: ''; display: block; height: 2px; }")]
+    [InlineData("::after { content: ''; display: block; height: 2px; background-color: currentcolor; }")]
+    [InlineData("::before { content: '>'; }")]
+    [InlineData("::before { content: '> '; display: inline-block; padding: 2px; border: 1px solid; }")]
+    [InlineData("::after { content: 'more'; position: absolute; }")]
+    public async Task HoveringAnElementRepaintsWhatItsPseudoElementsInherit(string pseudo)
+    {
+        var rule = "#link { color: rgb(0, 0, 200); } #link:hover { color: rgb(200, 0, 0); text-decoration: underline; } #link" + pseudo;
+        var (document, harness) = await OpenAsync(rule, """<div class="card"><a id="link" href="#">Link</a> and more</div>""");
+        var before = harness.PrepareFrame();
+
+        AssertIsRepainted(harness, before, document.GetElementById("link"));
+    }
+
+    [Theory]
+    [InlineData(".box:hover + .tip { color: rgb(200, 0, 0); }")]
+    [InlineData(".box:hover ~ .tip { color: rgb(200, 0, 0); }")]
+    [InlineData(".box:hover + .tip + p { color: rgb(200, 0, 0); }")]
+    [InlineData(".box:hover ~ p i { background-color: rgb(200, 0, 0); }")]
+    [InlineData(":is(.box:hover, .box:focus) + .tip { color: rgb(200, 0, 0); }")]
+    [InlineData(":is(.box:hover + .tip) + p { color: rgb(200, 0, 0); }")]
+    [InlineData(".box:not(:hover) + .tip { color: rgb(200, 0, 0); }")]
+    [InlineData(".box:hover + .tip::before { background-color: rgb(200, 0, 0); } .tip::before { content: ''; display: block; height: 4px; }")]
+    public async Task HoveringWhatStylesItsSiblingsRepaintsThem(string rule)
+    {
+        var (document, harness) = await OpenAsync(rule, """<div class="box" id="box">Box</div><div class="tip">Tip</div><p>Other <i>text</i></p>""");
+        var before = harness.PrepareFrame();
+
+        AssertIsRepainted(harness, before, document.GetElementById("box"));
+    }
+
+    [Theory]
+    [InlineData("a:hover { background-color: rgb(200, 200, 0); }")]
+    [InlineData("a:hover { background-color: rgb(200, 200, 0); } a { border-radius: 4px; padding: 2px; }")]
+    [InlineData("a { border: 1px solid; background-color: rgb(200, 200, 0); } a:hover { background: none; border-color: rgb(200, 0, 0); color: rgb(0, 0, 200); }")]
+    [InlineData("a:hover { background-color: rgb(200, 200, 0); } a { position: relative; top: 2px; }")]
+    [InlineData("a:hover i { background-color: rgb(200, 200, 0); } i { border-right: 2px solid rgb(0, 200, 0); }")]
+    [InlineData("a:hover { background-color: rgb(200, 200, 0); } .card { direction: rtl; }")]
+    [InlineData("a:hover { background-image: linear-gradient(rgb(200, 0, 0), rgb(0, 0, 200)); }")]
+    public async Task HoveringAnInlineBoxRepaintsItsDecorationsOnEachLine(string rule)
+    {
+        var (document, harness) = await OpenAsync(rule, """<div class="card">Some text with <a id="link" href="#">a link <i>on several</i> lines of it</a> and more</div>""");
+        var before = harness.PrepareFrame();
+
+        AssertIsRepainted(harness, before, document.GetElementById("link"));
+    }
+
+    [Fact]
+    public async Task HoveringWhatResizesASiblingPatchesTheFrame()
+    {
+        var (document, harness) = await OpenAsync(".box:hover + .tip { padding: 10px; } .tip { position: absolute; }", """<div class="box" id="box">Box</div><div class="tip">Tip</div><p>Other</p>""");
+        var before = harness.PrepareFrame();
+
+        harness.SetHoveredElement(document.GetElementById("box"));
+        var patched = harness.UpdateFrame();
+
+        Assert.NotNull(patched);
+        Assert.NotEqual(before.Rasterize().Data, patched!.Rasterize().Data);
+        Assert.Equal(harness.PrepareFrame().Rasterize().Data, patched.Rasterize().Data);
+    }
+
+    [Theory]
+    [InlineData(".box:hover + .other { color: rgb(200, 0, 0); }")]
+    [InlineData(".box:hover + p { color: rgb(200, 0, 0); }")]
+    public async Task HoveringWhatHasNoSiblingToStyleKeepsTheFrame(string rule)
+    {
+        var (document, harness) = await OpenAsync(rule, """<div class="box" id="box">Box</div><div class="tip">Tip</div><p>Other <i>text</i></p>""");
+        var frame = harness.PrepareFrame();
+
+        harness.SetHoveredElement(document.GetElementById("box"));
+
+        Assert.Same(frame, harness.UpdateFrame());
+    }
+
+    [Fact]
+    public async Task HoveringWhatShowsAHiddenSiblingPatchesTheFrame()
+    {
+        // a menu shown by hovering the box before it
+        var (document, harness) = await OpenAsync(".card { position: relative; } #menu { display: none; position: absolute; top: 20px; left: 10px; } .box:hover + #menu { display: block; }", """<div class="card"><div class="box" id="box">Box</div><div id="menu">Entries</div></div><p>Text</p>""");
+        var before = harness.PrepareFrame();
+
+        harness.SetHoveredElement(document.GetElementById("box"));
+        var patched = harness.UpdateFrame();
+
+        Assert.NotNull(patched);
+        Assert.NotEqual(before.Rasterize().Data, patched!.Rasterize().Data);
+        Assert.Equal(harness.PrepareFrame().Rasterize().Data, patched.Rasterize().Data);
+    }
+
+    [Fact]
+    public async Task FocusingWhatStylesItsSiblingsPatchesTheFrame()
+    {
+        var (document, harness) = await OpenAsync("input:focus + .hint { color: rgb(200, 0, 0); }", """<div class="card"><input id="field"><span class="hint">Hint</span></div>""");
+        harness.PrepareFrame();
+        var field = (IHtmlInputElement)document.GetElementById("field")!;
+
+        field.DoFocus();
+        harness.NotifyStateChanged(field);
+        var patched = harness.UpdateFrame();
+
+        Assert.NotNull(patched);
+        Assert.Equal(harness.PrepareFrame().Rasterize().Data, patched!.Rasterize().Data);
+    }
+
+    // hovers the element, leaves it and hovers it again: each time the frame is painted again
+    // without a layout, to what a layout shows
+    private static void AssertIsRepainted(IDomHarness harness, RenderedFrame before, IElement? element)
+    {
+        Assert.NotNull(element);
+        var resting = before.Rasterize().Data;
+        var frames = new List<RenderedFrame>();
+
+        foreach (var hovered in new[] { element, null, element })
+        {
+            harness.SetHoveredElement(hovered);
+            var patched = harness.UpdateFrame();
+
+            Assert.NotNull(patched);
+            Assert.Same(before.HitTestMap, patched!.HitTestMap);
+            frames.Add(patched);
+        }
+
+        Assert.NotEqual(resting, frames[0].Rasterize().Data);
+        Assert.Equal(resting, frames[1].Rasterize().Data);
+        Assert.Equal(frames[0].Rasterize().Data, frames[2].Rasterize().Data);
+        Assert.Equal(harness.PrepareFrame().Rasterize().Data, frames[2].Rasterize().Data);
+    }
+
+    // a red pixel
+    private const string Pixel = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+
+    [Theory]
     [InlineData("body:has(.card:hover) .card { color: rgb(200, 0, 0); }")]
     public async Task HoveringWhatStylesOtherElementsNeedsALayout(string rule)
     {

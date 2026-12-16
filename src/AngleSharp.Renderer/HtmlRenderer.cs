@@ -255,7 +255,12 @@ public sealed partial class HtmlRenderer
         Dictionary<IElement, SubframeEntry> Subframes)
     {
         // only needed for what the render tree does not hold (e.g. ::placeholder), so it is built on demand
-        public IStyleCollection? StyleCollection => LazyStyleCollection.Value;
+        public IStyleCollection? StyleCollection => _changedStyleCollection ?? LazyStyleCollection.Value;
+
+        // the rules with those of style sheets added since the layout (see LayoutSnapshot.TryTakeStyleSheets)
+        private IStyleCollection? _changedStyleCollection;
+
+        public void ReplaceStyleCollection(IStyleCollection styles) => _changedStyleCollection = styles;
 
         // Trial layouts per element, for this render only (see TrialLayout). The inputs are
         // large, so they are kept with each result rather than as keys of one big table.
@@ -322,6 +327,12 @@ public sealed partial class HtmlRenderer
 
         /// <summary>Where the not rendered children of a flow would paint, for showing them in a frame (see <see cref="LayoutSnapshot"/>).</summary>
         public Dictionary<IElement, PaintLayer>? Layers { get; init; }
+
+        /// <summary>The same for what paints with the flow of the page, as the root element's box does.</summary>
+        public PaintLayer? PageLayer { get; set; }
+
+        /// <summary>The same for the children of the body, if that keeps its positioned boxes.</summary>
+        public PaintLayer? BodyLayer { get; set; }
 
         /// <summary>The commands of the boxes with <see cref="Entries"/>, for replacing them in a frame (see <see cref="LayoutSnapshot"/>).</summary>
         public Dictionary<IElement, (RenderCommand First, int Count)>? Ranges { get; init; }
@@ -841,6 +852,106 @@ public sealed partial class HtmlRenderer
                 displayList.RemoveFrom(rangeStart);
                 displayList.ReplaceRange(index, 2, range);
                 return;
+            }
+        }
+    }
+
+    /// <summary>
+    /// What layouts add to what is around them: their commands, and the boxes waiting for a
+    /// container (sticky ones, and those held back by their <see cref="PositionedScope"/>). It can
+    /// be taken back, or brought into another order than the layouts were done in.
+    /// </summary>
+    private sealed class LayoutOutput
+    {
+        private readonly DisplayList _displayList;
+        private readonly List<System.Collections.IList> _waiting = [];
+        private readonly (float Right, float Bottom)? _textExtent = s_textExtent;
+
+        public LayoutOutput(DisplayList displayList, LayoutContext context)
+        {
+            _displayList = displayList;
+
+            if (context.StickyScopes.TryPeek(out var stickyScope))
+            {
+                _waiting.Add(stickyScope);
+            }
+
+            if (context.StickyFlows.TryPeek(out var stickyFlow))
+            {
+                _waiting.Add(stickyFlow);
+            }
+
+            foreach (var scope in context.PositionedScopes)
+            {
+                if (scope.IsBarrier)
+                {
+                    break;
+                }
+
+                _waiting.Add(scope.Boxes);
+            }
+        }
+
+        /// <summary>Gets how much there is so far (of the commands, and of each kind of waiting boxes).</summary>
+        public int[] Mark() => [_displayList.Commands.Count, .. _waiting.Select(static boxes => boxes.Count)];
+
+        /// <summary>Takes back what was added since the mark (and how far all text since this was created extends).</summary>
+        public void RemoveFrom(int[] mark)
+        {
+            _displayList.RemoveFrom(mark[0]);
+            s_textExtent = _textExtent;
+
+            for (var list = 0; list < _waiting.Count; list++)
+            {
+                for (var index = _waiting[list].Count - 1; index >= mark[list + 1]; index--)
+                {
+                    _waiting[list].RemoveAt(index);
+                }
+            }
+        }
+
+        /// <summary>Brings adjacent pieces (everything added since the first of them) into the given order.</summary>
+        public void Reorder(IReadOnlyList<(int[] Start, int[] End)> pieces)
+        {
+            if (IsOutOfOrder(0))
+            {
+                var commands = pieces.SelectMany(piece => _displayList.Commands.Skip(piece.Start[0]).Take(piece.End[0] - piece.Start[0])).ToList();
+                _displayList.ReplaceRange(_displayList.Commands.Count - commands.Count, commands.Count, commands);
+            }
+
+            for (var list = 0; list < _waiting.Count; list++)
+            {
+                if (IsOutOfOrder(list + 1))
+                {
+                    var waiting = _waiting[list];
+                    var boxes = pieces.SelectMany(piece => Enumerable.Range(piece.Start[list + 1], piece.End[list + 1] - piece.Start[list + 1])).Select(index => waiting[index]).ToList();
+                    var start = waiting.Count - boxes.Count;
+
+                    for (var index = 0; index < boxes.Count; index++)
+                    {
+                        waiting[start + index] = boxes[index];
+                    }
+                }
+            }
+
+            bool IsOutOfOrder(int list)
+            {
+                var end = 0;
+
+                foreach (var piece in pieces)
+                {
+                    if (piece.End[list] > piece.Start[list])
+                    {
+                        if (piece.Start[list] < end)
+                        {
+                            return true;
+                        }
+
+                        end = piece.End[list];
+                    }
+                }
+
+                return false;
             }
         }
     }
@@ -3680,8 +3791,12 @@ public sealed partial class HtmlRenderer
         if (s_layoutCapture.Value is { Containers: { } containers })
         {
             // what LayoutOutOfFlowChildren gives a child shown later (see FindLayoutRoot)
+            var isContainingBlock = ActsAsContainingBlock(styleMap, positionedContainingX);
             containers[node.Ref] = new ContainerEntry(node, containingX, borderBoxY + borderTop + paddingTop, containingWidth, inheritedTextStyle, maxY, float.NaN,
-                borderBoxX + borderLeft, borderBoxY + borderTop, paddingLeft + containingWidth + paddingRight, paddingTop + contentHeight + paddingBottom);
+                isContainingBlock ? borderBoxX + borderLeft : positionedContainingX,
+                isContainingBlock ? borderBoxY + borderTop : positionedContainingY,
+                isContainingBlock ? paddingLeft + containingWidth + paddingRight : positionedContainingWidth,
+                isContainingBlock ? paddingTop + contentHeight + paddingBottom : positionedContainingHeight);
         }
 
         LayoutOutOfFlowChildren(contentHeight);
@@ -4404,8 +4519,31 @@ public sealed partial class HtmlRenderer
             }
         }
 
+        var columnSizes = columns.Select(t => t.Pixels).ToList();
+        var columnAlignment = ResolveGridContentAlignment(justifyContent, columnSizes, resolvedColumnGap, containingWidth);
+
+        // Measuring an item by a trial lays out its whole subtree twice (e.g. the article of a page,
+        // in nested grids), so the ones that size their rows are laid out for real to do so. Their
+        // layouts stay, unless the rows come out otherwise (see below).
+        var itemsSizingRows = s_measuringHeightOnly || s_trialDepth > 0 || !float.IsNaN(containerHeight) || subgridItems.Exists(static item => item.Rows) ||
+            s_columnBreakCapture.Value is not null || context.LineClampScopes.Count > 0
+            ? []
+            : FindItemsSizingRows(itemPlacements, textPlacements.Values.Select(static text => text.Row), rows, styleMap,
+                ResolveAuthoredDimension(styleMap, "min-height", float.NaN, 0f, gridVerticalBorderAndPadding) > 0f, context);
+        var laidOutItems = new Dictionary<ElementRenderNode, (float Top, float Height)>(ReferenceEqualityComparer.Instance);
+
+        foreach (var (element, _, _) in itemsSizingRows)
+        {
+            laidOutItems.Add(element, default);
+        }
+
         foreach (var (element, placementColumn, placementRow) in itemPlacements)
         {
+            if (laidOutItems.ContainsKey(element))
+            {
+                continue;
+            }
+
             if (subgridItems.Exists(item => item.Rows && ReferenceEquals(item.Element, element)))
             {
                 // its items size the rows it spans, as if they were items of this grid
@@ -4471,6 +4609,28 @@ public sealed partial class HtmlRenderer
             }
         }
 
+        var output = itemsSizingRows.Count > 0 ? new LayoutOutput(displayList, context) : null;
+        var outputPieces = new List<(int Position, int[] Start, int[] End)>();
+
+        foreach (var (element, placementColumn, placementRow) in itemsSizingRows)
+        {
+            var currentRowSizes = rows.Select(static track => track.Pixels).ToList();
+            var position = gridItems.IndexOf(element);
+            var start = output!.Mark();
+            var height = LayOutItem(element, position, placementColumn, placementRow, currentRowSizes, default, sizesItsRow: true);
+            outputPieces.Add((position, start, output.Mark()));
+            laidOutItems[element] = (GetGridTrackOffset(currentRowSizes, placementRow.LineIndex, resolvedRowGap), height);
+
+            if (rows[placementRow.LineIndex].Kind == GridTrackSizeKind.Fraction)
+            {
+                fractionRowContent[placementRow.LineIndex] = Math.Max(fractionRowContent.GetValueOrDefault(placementRow.LineIndex), height);
+            }
+            else
+            {
+                GrowGridRowsOrDefer(rows, spanningRowGrowths, placementRow, height, resolvedRowGap);
+            }
+        }
+
         GrowGridRowsBySpan(rows, spanningRowGrowths, resolvedRowGap);
 
         if (!float.IsNaN(containerHeight))
@@ -4495,7 +4655,6 @@ public sealed partial class HtmlRenderer
             }
         }
 
-        var columnSizes = columns.Select(t => t.Pixels).ToList();
         var rowSizes = rows.Select(t => t.Pixels).ToList();
 
         foreach (var subgridItem in subgridItems)
@@ -4551,18 +4710,47 @@ public sealed partial class HtmlRenderer
                 GrowGridRowsOrDefer(rows, spanningRowGrowths, new GridPlacement(placementRow.LineIndex + row, 1), height, resolvedRowGap);
             }
         }
-        var columnAlignment = ResolveGridContentAlignment(justifyContent, columnSizes, resolvedColumnGap, containingWidth);
+
         var rowAlignment = ResolveGridContentAlignment(styleMap.GetValueOrDefault("align-content")?.Trim().ToLowerInvariant(), rowSizes, resolvedRowGap, containerHeight);
 
-        // Pass 2: lay out every item for real, against the now-fully-resolved track sizes.
-        foreach (var child in gridItems)
+        // An item laid out already has to be where its row is now, and as tall: otherwise (e.g.
+        // beside a taller one, or with a min-height to fill) all are laid out like the others.
+        if (itemsSizingRows.Exists(item => laidOutItems[item.Element] is var (top, height) &&
+            (Math.Abs(rowAlignment.Offset + GetGridTrackOffset(rowSizes, item.Row.LineIndex, resolvedRowGap + rowAlignment.Spacing) - top) > GridRowTolerance ||
+            Math.Abs(rowSizes[item.Row.LineIndex] - height) > GridRowTolerance)))
         {
+            output!.RemoveFrom(outputPieces[0].Start);
+            outputPieces.Clear();
+            paintOrder = new PaintOrder();
+
+            foreach (var (element, placementColumn, _) in itemsSizingRows)
+            {
+                context.GridItemHeights[(element.Ref, GetGridTrackSpanSize(columnSizes, placementColumn.LineIndex, placementColumn.Span, resolvedColumnGap, containingWidth), maxY)] = laidOutItems[element].Height;
+            }
+
+            laidOutItems.Clear();
+        }
+
+        var placements = itemPlacements.ToDictionary(static item => item.Element, static item => (item.Column, item.Row), (IEqualityComparer<ElementRenderNode>)ReferenceEqualityComparer.Instance);
+
+        // Pass 2: lay out every item for real, against the now-fully-resolved track sizes.
+        for (var position = 0; position < gridItems.Count; position++)
+        {
+            var child = gridItems[position];
+
             // only the height of the grid is asked for, which is its rows': the items would be laid
             // out (with all the grids and flex containers in them) for nothing
             if (s_measuringHeightOnly)
             {
                 continue;
             }
+
+            if (child is ElementRenderNode laidOut && laidOutItems.ContainsKey(laidOut))
+            {
+                continue;
+            }
+
+            var pieceStart = output?.Mark();
 
             if (child is TextRenderNode textNode)
             {
@@ -4582,22 +4770,55 @@ public sealed partial class HtmlRenderer
                 var textX = textCellX + PlaceInGridArea(textJustify, 0f, 0f, textCellWidth, textWidth);
                 var textCursorY = textCellY + (textAlign == GridSelfAlignment.Stretch ? 0f : PlaceInGridArea(textAlign, 0f, 0f, textCellHeight, textHeight));
                 LayoutWrappedText(text, textX, textWidth, ref textCursorY, inheritedTextStyle, context, displayList, maxY, 0f, textSource: textNode.Ref, isTextRun: true);
-                continue;
             }
-
-            if (child is not ElementRenderNode elementChild)
+            else if (child is ElementRenderNode elementChild)
             {
-                continue;
+                var (placementColumn, placementRow) = placements[elementChild];
+                LayOutItem(elementChild, position, placementColumn, placementRow, rowSizes, rowAlignment, sizesItsRow: false);
             }
 
-            var (_, effectivePlacementColumn, effectivePlacementRow) = itemPlacements.First(p => ReferenceEquals(p.Element, elementChild));
+            if (pieceStart is not null)
+            {
+                outputPieces.Add((position, pieceStart, output!.Mark()));
+            }
+        }
 
+        // the items paint in their own order, not in the one they were laid out in
+        if (laidOutItems.Count > 0)
+        {
+            output!.Reorder(outputPieces.OrderBy(static piece => piece.Position).Select(static piece => (piece.Start, piece.End)).ToList());
+        }
+
+        // Where the border box starts in the grid area: after the start margin, with the free
+        // space going to auto margins (never below zero), or else aligned by `*-self`.
+        static float PlaceInGridArea(GridSelfAlignment alignment, float marginStart, float marginEnd, float available, float itemSize)
+        {
+            var free = available - itemSize;
+            var autoStart = float.IsNaN(marginStart);
+            var autoEnd = float.IsNaN(marginEnd);
+            var offset = autoStart || autoEnd
+                ? autoStart && autoEnd ? Math.Max(0f, free) / 2f : autoStart ? Math.Max(0f, free) : 0f
+                : alignment switch
+                {
+                    GridSelfAlignment.Center => free / 2f,
+                    GridSelfAlignment.End => free,
+                    _ => 0f,
+                };
+
+            return ZeroIfNaN(marginStart) + offset;
+        }
+
+        // Lays out an item in its grid area, or (to size its row) where that starts, as tall as its
+        // content. Gives the height of its margin box.
+        float LayOutItem(ElementRenderNode elementChild, int position, GridPlacement effectivePlacementColumn, GridPlacement effectivePlacementRow,
+            IReadOnlyList<float> rowSizes, (float Offset, float Spacing) rowAlignment, bool sizesItsRow)
+        {
             var contentX = borderBoxX + borderLeft + paddingLeft;
             var contentY = borderBoxY + borderTop + paddingTop;
             var cellX = contentX + columnAlignment.Offset + GetGridTrackOffset(columnSizes, effectivePlacementColumn.LineIndex, resolvedColumnGap + columnAlignment.Spacing);
             var cellY = contentY + rowAlignment.Offset + GetGridTrackOffset(rowSizes, effectivePlacementRow.LineIndex, resolvedRowGap + rowAlignment.Spacing);
             var cellWidth = GetGridTrackSpanSize(columnSizes, effectivePlacementColumn.LineIndex, effectivePlacementColumn.Span, resolvedColumnGap + columnAlignment.Spacing, containingWidth);
-            var cellHeight = GetGridTrackSpanSize(rowSizes, effectivePlacementRow.LineIndex, effectivePlacementRow.Span, resolvedRowGap + rowAlignment.Spacing, containingWidth);
+            var cellHeight = sizesItsRow ? float.NaN : GetGridTrackSpanSize(rowSizes, effectivePlacementRow.LineIndex, effectivePlacementRow.Span, resolvedRowGap + rowAlignment.Spacing, containingWidth);
             var childStyleMap = GetOrCreateStyleMap(context, elementChild.Ref, elementChild.ComputedStyle);
             var childBox = WithPercentagePadding(ResolveBoxStyle(childStyleMap, elementChild.Ref), childStyleMap, cellWidth);
             var childHorizontalExtras = childBox.BorderWidth.Left + childBox.BorderWidth.Right + childBox.Padding.Left + childBox.Padding.Right;
@@ -4653,25 +4874,6 @@ public sealed partial class HtmlRenderer
             // LayoutNode adds a definite top margin itself
             var alignedCellY = cellY + PlaceInGridArea(alignSelf, childMarginTop, childMarginBottom, availableHeight, childBorderBoxHeight) - ZeroIfNaN(childMarginTop);
 
-            // Where the border box starts in the grid area: after the start margin, with the free
-            // space going to auto margins (never below zero), or else aligned by `*-self`.
-            static float PlaceInGridArea(GridSelfAlignment alignment, float marginStart, float marginEnd, float available, float itemSize)
-            {
-                var free = available - itemSize;
-                var autoStart = float.IsNaN(marginStart);
-                var autoEnd = float.IsNaN(marginEnd);
-                var offset = autoStart || autoEnd
-                    ? autoStart && autoEnd ? Math.Max(0f, free) / 2f : autoStart ? Math.Max(0f, free) : 0f
-                    : alignment switch
-                    {
-                        GridSelfAlignment.Center => free / 2f,
-                        GridSelfAlignment.End => free,
-                        _ => 0f,
-                    };
-
-                return ZeroIfNaN(marginStart) + offset;
-            }
-
             var childCursor = alignedCellY;
             var childPreviousBlockMarginBottom = MarginStrut.Zero;
             var childSuppressNextBlockTopMargin = false;
@@ -4685,7 +4887,7 @@ public sealed partial class HtmlRenderer
             if (justifySelf == GridSelfAlignment.Stretch && alignSelf == GridSelfAlignment.Stretch && !hasAutoInlineMargin && !hasAutoBlockMargin && GetContentSizeKeyword(childStyleMap, "width") is null)
             {
                 RecordItemEntry(elementChild, alignedCellX, alignedCellY, resolvedChildContentWidth, inheritedTextStyle, maxY, itemContainingX, itemContainingY, itemContainingWidth, itemContainingHeight,
-                    new ItemLayout(true, resolvedChildContentWidth, resolvedChildContentHeight, CrossMarginsPlaced: false, usedMargins)
+                    new ItemLayout(true, resolvedChildContentWidth, sizesItsRow ? null : resolvedChildContentHeight, CrossMarginsPlaced: false, usedMargins)
                     {
                         PercentageBasisWidth = cellWidth,
                         Grid = CreateGridItemContribution(elementChild, childStyleMap, cellWidth, maxY, context),
@@ -4709,7 +4911,7 @@ public sealed partial class HtmlRenderer
                 isFlexItem: true,
                 isRowDirection: true,
                 flexMainSize: resolvedChildContentWidth,
-                flexCrossSize: resolvedChildContentHeight,
+                flexCrossSize: sizesItsRow ? null : resolvedChildContentHeight,
                 positionedContainingX: itemContainingX,
                 positionedContainingY: itemContainingY,
                 positionedContainingWidth: itemContainingWidth,
@@ -4717,7 +4919,14 @@ public sealed partial class HtmlRenderer
                 mainAxisMarginsPlaced: true,
                 percentageBasisWidth: cellWidth);
             SetUsedMargins(elementChild.Ref, usedMargins);
-            paintOrder.Track(elementChild, displayList, itemRangeStart, context);
+            paintOrder.Track(elementChild, displayList, itemRangeStart, context, position: position);
+
+            if (sizesItsRow)
+            {
+                RecordDeferredMainSize(elementChild, Math.Max(0f, childCursor - alignedCellY));
+            }
+
+            return childCursor + childPreviousBlockMarginBottom - cellY;
 
             EdgeSizes ResolveUsedGridMargins()
             {
@@ -4861,7 +5070,10 @@ public sealed partial class HtmlRenderer
             {
                 // what a child shown later is laid out from (see FindLayoutRoot)
                 containers[node.Ref] = new ContainerEntry(node, contentX, contentY, containingWidth, inheritedTextStyle, maxY, float.NaN,
-                    paddingBoxX, paddingBoxY, paddingBoxWidth, paddingBoxHeight);
+                    isContainingBlock ? paddingBoxX : positionedContainingX,
+                    isContainingBlock ? paddingBoxY : positionedContainingY,
+                    isContainingBlock ? paddingBoxWidth : positionedContainingWidth,
+                    isContainingBlock ? paddingBoxHeight : positionedContainingHeight);
             }
 
             // the ones painted below the items (negative z-index, met first) go before them
@@ -4912,7 +5124,7 @@ public sealed partial class HtmlRenderer
                     continue;
                 }
 
-                paintOrder.Track(child, displayList, childRangeStart, context);
+                paintOrder.Track(child, displayList, childRangeStart, context, position: int.MaxValue);
             }
         }
 
@@ -6005,6 +6217,102 @@ public sealed partial class HtmlRenderer
 
         return tracks;
     }
+
+    // how far the place and height of an item laid out to size its row may be off (both are sums of
+    // floats), also when it is measured again elsewhere
+    private const float GridRowTolerance = 0.005f;
+
+    // an item beside others, or in a grid that may be taller than its rows, may have to be laid out
+    // again, so it has to be worth trying
+    private const int MinElementsSizingRow = 32;
+
+    /// <summary>
+    /// Finds the items to lay out for real to size their rows (which need an automatic height to
+    /// do so), in the order of the rows: the only one of a row, or one holding more than all the
+    /// others touching it, as it is likely the tallest. It has to look the same at its own height
+    /// as stretched to the row of that height, and its place has to be known from the rows above.
+    /// </summary>
+    private static List<(ElementRenderNode Element, GridPlacement Column, GridPlacement Row)> FindItemsSizingRows(
+        List<(ElementRenderNode Element, GridPlacement Column, GridPlacement Row)> items,
+        IEnumerable<GridPlacement> textRows,
+        List<GridTrackSize> rows,
+        Dictionary<string, string> containerStyle,
+        bool hasMinimumHeight,
+        LayoutContext context)
+    {
+        var found = new List<(ElementRenderNode Element, GridPlacement Column, GridPlacement Row)>();
+        var itemsByRow = new List<(ElementRenderNode Element, GridPlacement Column, GridPlacement Row)>?[rows.Count];
+        var rowsWithText = textRows.Select(static row => row.LineIndex).ToHashSet();
+
+        foreach (var item in items)
+        {
+            for (var row = item.Row.LineIndex; row < Math.Min(rows.Count, item.Row.LineIndex + item.Row.Span); row++)
+            {
+                (itemsByRow[row] ??= []).Add(item);
+            }
+        }
+
+        for (var row = 0; row < rows.Count; row++)
+        {
+            var track = rows[row];
+
+            if (itemsByRow[row] is { } candidates && !rowsWithText.Contains(row) &&
+                track.Kind != GridTrackSizeKind.Fixed && track.MaxPixels is null && track.MinPixels is null or 0f)
+            {
+                var isAlone = candidates.Count == 1 && !hasMinimumHeight;
+                var sizes = isAlone ? [] : candidates.Select(static item => CountElements(item.Element.Ref)).ToList();
+                var largest = isAlone ? 0 : sizes.IndexOf(sizes.Max());
+
+                if ((isAlone || sizes[largest] >= MinElementsSizingRow && sizes[largest] * 2 > sizes.Sum()) &&
+                    candidates[largest].Row.Span == 1 && CanSizeGridRow(candidates[largest].Element, containerStyle, context))
+                {
+                    found.Add(candidates[largest]);
+                }
+            }
+
+            // the rows after it are placed once the free space is shared
+            if (track.Kind == GridTrackSizeKind.Fraction)
+            {
+                break;
+            }
+        }
+
+        return found;
+
+        static int CountElements(INode node)
+        {
+            var count = 1;
+
+            foreach (var child in node.ChildNodes)
+            {
+                count += child is IElement ? CountElements(child) : 0;
+            }
+
+            return count;
+        }
+    }
+
+    // as CanDeferFlexItemHeight: a height that is its content's, in which nothing refers to a definite one
+    private static bool CanSizeGridRow(ElementRenderNode item, Dictionary<string, string> containerStyle, LayoutContext context)
+    {
+        var style = GetOrCreateStyleMap(context, item.Ref, item.ComputedStyle);
+
+        return IsAutomatic("height") &&
+            ResolveGridSelfAlignment(style, "justify-self", containerStyle, "justify-items") == GridSelfAlignment.Stretch &&
+            ResolveGridSelfAlignment(style, "align-self", containerStyle, "align-items") == GridSelfAlignment.Stretch &&
+            !Array.Exists(s_marginProperties, property => style.GetValueOrDefault(property)?.Trim() == "auto") &&
+            GetContentSizeKeyword(style, "width") is null &&
+            string.IsNullOrWhiteSpace(style.GetValueOrDefault("aspect-ratio")?.Replace("auto", string.Empty)) &&
+            !IsReplacedElement(item.Ref) &&
+            !IsTableDisplay(style) &&
+            !IsStickyPositioned(style) &&
+            !Array.Exists(s_heightPercentageProperties, property => HasPercentage(style, property)) &&
+            !HasPercentageHeights(item, context);
+
+        bool IsAutomatic(string property) => style.GetValueOrDefault(property)?.Trim() is null or "" or "auto";
+    }
+
+    private static readonly string[] s_marginProperties = ["margin-top", "margin-right", "margin-bottom", "margin-left"];
 
     private static float MeasureGridItemHeight(ElementRenderNode element, float containingWidth, RenderTextStyle inheritedTextStyle, LayoutContext context, float maxY)
     {
@@ -9416,7 +9724,7 @@ public sealed partial class HtmlRenderer
         // the "z-index" of the floats moved, below that of all positioned boxes
         private const int FloatLayer = int.MinValue;
 
-        private readonly List<(int Z, int Order, RenderCommand First, int Count, IElement Element)> _raised = [];
+        private readonly List<(int Z, (int Position, int Index) Order, RenderCommand First, int Count, IElement Element)> _raised = [];
         // the bounds of the floats moved (null if not known), and the atomic inlines of the children
         // that paint above them where they overlap one
         private List<RenderRect?>? _floatBounds;
@@ -9428,7 +9736,8 @@ public sealed partial class HtmlRenderer
         /// <summary>Gets the children moved to the end, in the order they paint (once applied).</summary>
         public IReadOnlyList<RaisedChild> Applied { get; private set; } = [];
 
-        public void Track(IRenderNode child, DisplayList displayList, int start, LayoutContext context, bool isBlockFlow = false)
+        // (the position of the child among the others is needed if they are not tracked in their order)
+        public void Track(IRenderNode child, DisplayList displayList, int start, LayoutContext context, bool isBlockFlow = false, int position = 0)
         {
             var count = displayList.Commands.Count - start;
             _context = context;
@@ -9440,13 +9749,13 @@ public sealed partial class HtmlRenderer
                 // all positioned boxes, relative ones too, paint above the in-flow content
                 if ((IsOutOfFlowPositioned(styleMap) || IsRelativePositioned(styleMap) || HasExplicitZIndex(styleMap)) && ParseZIndex(styleMap) >= 0)
                 {
-                    _raised.Add((ParseZIndex(styleMap), _raised.Count, displayList.Commands[start], count, element.Ref));
+                    _raised.Add((ParseZIndex(styleMap), (position, _raised.Count), displayList.Commands[start], count, element.Ref));
                 }
                 else if (!HasExplicitZIndex(styleMap))
                 {
                     if (isBlockFlow && IsFloated(styleMap) && !IsOutOfFlowPositioned(styleMap) && !IsRelativePositioned(styleMap))
                     {
-                        _raised.Add((FloatLayer, _raised.Count, displayList.Commands[start], count, element.Ref));
+                        _raised.Add((FloatLayer, (position, _raised.Count), displayList.Commands[start], count, element.Ref));
                         (_floatBounds ??= []).Add(s_layoutCapture.Value is { } capture && capture.TryGet(element.Ref, out var floatMetrics)
                             ? new RenderRect(floatMetrics.BorderBoxX, floatMetrics.BorderBoxY, floatMetrics.BorderBoxWidth, floatMetrics.BorderBoxHeight)
                             : null);
@@ -9454,21 +9763,21 @@ public sealed partial class HtmlRenderer
 
                     // the positioned boxes in it paint with those of this flow (e.g. a tooltip in a
                     // floated button above the blocks after it, CSS 2.2 Appendix E)
-                    Hoist(element.Ref, displayList, start, count, context);
+                    Hoist(element.Ref, displayList, start, count, context, position);
                     return;
                 }
             }
 
             if (child is ElementRenderNode other)
             {
-                Hoist(other.Ref, null, 0, 0, context);
+                Hoist(other.Ref, null, 0, 0, context, position);
             }
         }
 
         // Takes the positioned boxes painting last in the box of a child (not a stacking context
         // itself) as children of this flow, if the box opens no scope around them (e.g. a clip, an
         // opacity or a transform); those that stay in it are no candidates anymore.
-        private void Hoist(IElement box, DisplayList? displayList, int start, int count, LayoutContext context)
+        private void Hoist(IElement box, DisplayList? displayList, int start, int count, LayoutContext context, int position)
         {
             var candidates = context.HoistCandidates;
 
@@ -9507,8 +9816,8 @@ public sealed partial class HtmlRenderer
             {
                 var candidate = inside[index];
 
-                if (IndexOf(commands, candidate.First, start, count) is >= 0 and var position &&
-                    position + candidate.Count <= start + count && !HasOpenScope(commands, start, position))
+                if (IndexOf(commands, candidate.First, start, count) is >= 0 and var first &&
+                    first + candidate.Count <= start + count && !HasOpenScope(commands, start, first))
                 {
                     // raised once it is known to overlap a float of this flow (see Apply)
                     if (candidate.Z == InlineContentLayer)
@@ -9517,7 +9826,7 @@ public sealed partial class HtmlRenderer
                         continue;
                     }
 
-                    _raised.Add((candidate.Z, _raised.Count, candidate.First, candidate.Count, candidate.Element));
+                    _raised.Add((candidate.Z, (position, _raised.Count), candidate.First, candidate.Count, candidate.Element));
                     _hasHoisted = true;
                     ForgetRanges(candidate.Element.ParentElement, box);
                 }
@@ -9590,7 +9899,7 @@ public sealed partial class HtmlRenderer
                 {
                     if (_floatBounds.Exists(bounds => bounds is not { } rect || candidate.Bounds is not { } inline || Intersects(rect, inline)))
                     {
-                        _raised.Add((candidate.Z, _raised.Count, candidate.First, candidate.Count, candidate.Element));
+                        _raised.Add((candidate.Z, (0, _raised.Count), candidate.First, candidate.Count, candidate.Element));
                         _hasHoisted = true;
                         ForgetRanges(candidate.Element.ParentElement, box);
                     }

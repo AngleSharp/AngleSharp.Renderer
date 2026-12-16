@@ -61,9 +61,28 @@ internal sealed partial class InteractiveHtmlRendererState
     {
         if (element is not IPseudoElement)
         {
-            _animationTracker.Observe(element, computedStyle, isAnimated, _clockMs);
+            _animationTracker.Observe(element, computedStyle, isAnimated && !IsNotRendered(computedStyle), _clockMs);
         }
     }
+
+    private static bool IsNotRendered(ICssStyleDeclaration style) => style.GetPropertyValue("display") is "none";
+
+    /// <summary>
+    /// Ends the animations of what the layout does not render anymore, e.g. in a menu closed since.
+    /// </summary>
+    private void CancelUnrenderedAnimations(HtmlRenderer.LayoutSnapshot layout) =>
+        _animationTracker.CancelUnrendered(element =>
+        {
+            for (var current = element; current is not null; current = current.ParentElement)
+            {
+                if (layout.GetComputedStyle(current) is { } style && IsNotRendered(style))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        });
 
     /// <summary>
     /// Follows the CSS transitions of an element whose style was computed for painting, to
@@ -79,8 +98,6 @@ internal sealed partial class InteractiveHtmlRendererState
             var previousStyle = element is IPseudoElement ? null : _lastFrameLayout?.GetComputedStyle(element);
             _transitionTracker.Observe(element, computedStyle, previousStyle is not null && !IsNotRendered(previousStyle) ? previousStyle : null, authoredTransform);
         }
-
-        static bool IsNotRendered(ICssStyleDeclaration style) => style.GetPropertyValue("display") is "none";
     }
 
     private bool _isGivingAnimatedValues;
