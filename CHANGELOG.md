@@ -1,6 +1,6 @@
 # 0.13.1
 
-Released on tbd.
+Released on Wednesday, December 16 2026.
 
 - Improved performance of hovering, selecting text and painting on large pages
 - Improved performance of grid layouts whose items size their rows
@@ -19,6 +19,7 @@ Released on tbd.
 
 Released on Tuesday, November 24 2026.
 
+- Improved repainting an animated inline SVG
 - Fixed variable web fonts always being drawn with their default instance, bolder weights synthesized
 - Fixed `@font-face` matching ignoring weight ranges
 - Fixed `background-clip: text` on inline boxes painting the whole box instead of only its glyphs
@@ -52,7 +53,6 @@ Released on Tuesday, November 24 2026.
 - Fixed percentage heights of the items of a flex container that got its height from its own flex container being treated as `auto`
 - Fixed a positioned pseudo-element covering its element being hit instead of the positioned boxes in that element
 - Fixed the bounding box of SVG `image` elements being unknown
-- Improved repainting an animated inline SVG
 - Updated minimum version of AngleSharp to 1.11.0
 - Updated to use a minimum of AngleSharp.Css 1.6.0
 - Updated the document of an iframe to keep the render device of its browsing context, if it has one of its own
