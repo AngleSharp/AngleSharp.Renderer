@@ -1270,6 +1270,8 @@ public sealed partial class HtmlRenderer
                 cellHeights[index] = Math.Max(cellContentHeights[index], quirkyHeight);
             }
 
+            cellHeights[index] = Math.Max(cellHeights[index], cellContentHeights[index]);
+
             if (!float.IsNaN(cell.PercentHeight) && percentageHeightBase > 0f)
             {
                 var verticalCellExtras = metrics.BorderTop + metrics.BorderBottom + metrics.PaddingTop + metrics.PaddingBottom;
