@@ -1,3 +1,7 @@
+# 0.13.2
+
+- Fixed a percentage `min-width` inside a table cell widening the table beyond its specified width (#73)
+
 # 0.13.1
 
 Released on Wednesday, December 16 2026.

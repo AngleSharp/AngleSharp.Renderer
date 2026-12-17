@@ -3488,8 +3488,18 @@ public sealed partial class HtmlRenderer
             };
         }
 
-        var min = ClampToMinMaxWidth(styleMap, content.Min, percentageBase, horizontalExtras);
-        var max = ClampToMinMaxWidth(styleMap, content.Max, percentageBase, horizontalExtras);
+        var intrinsicStyleMap = styleMap;
+
+        if (styleMap.TryGetValue("min-width", out var rawMinWidth) && IsPercentageValue(rawMinWidth))
+        {
+            // A percentage min-width depends on the containing size being computed, so it is auto
+            // in an intrinsic contribution.
+            intrinsicStyleMap = new Dictionary<string, string>(styleMap, styleMap.Comparer);
+            intrinsicStyleMap.Remove("min-width");
+        }
+
+        var min = ClampToMinMaxWidth(intrinsicStyleMap, content.Min, percentageBase, horizontalExtras);
+        var max = ClampToMinMaxWidth(intrinsicStyleMap, content.Max, percentageBase, horizontalExtras);
         return new IntrinsicWidths(min + horizontalExtras + margins, Math.Max(min, max) + horizontalExtras + margins);
     }
 
