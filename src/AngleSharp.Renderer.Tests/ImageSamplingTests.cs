@@ -3,6 +3,7 @@ namespace AngleSharp.Renderer.Tests;
 using AngleSharp;
 using AngleSharp.Css;
 using SkiaSharp;
+using System.Text;
 
 public sealed class ImageSamplingTests
 {
@@ -55,7 +56,34 @@ public sealed class ImageSamplingTests
         AssertSmoothEdge(bitmap, 9, 10);
     }
 
+    [Theory]
+    [InlineData("background-size:40px 40px;background-repeat:no-repeat", 19, 20)]
+    [InlineData("background-size:20px 20px;background-repeat:space", 9, 10)]
+    [InlineData("background-size:2px 2px;background-repeat:no-repeat;transform:scale(20);transform-origin:top left", 19, 20)]
+    public async Task EnlargedCssGradientKeepsSharpEdge(string style, int blackX, int whiteX)
+    {
+        using var bitmap = await RenderAsync($"<div style=\"width:40px;height:40px;background-image:linear-gradient(to right, black 50%, white 50%);{style}\"></div>");
+
+        Assert.Equal(SKColors.Black, bitmap.GetPixel(blackX, 1));
+        Assert.Equal(SKColors.White, bitmap.GetPixel(whiteX, 1));
+    }
+
+    [Theory]
+    [InlineData("background-size:40px 40px;background-repeat:no-repeat", 19, 20)]
+    [InlineData("background-size:20px 20px;background-repeat:space", 9, 10)]
+    [InlineData("background-size:2px 2px;background-repeat:no-repeat;transform:scale(20);transform-origin:top left", 19, 20)]
+    public async Task EnlargedSvgBackgroundKeepsSharpEdge(string style, int blackX, int whiteX)
+    {
+        const string svg = """<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="white"/><rect width="1" height="2" fill="black"/></svg>""";
+        var imageUri = $"data:image/svg+xml;base64,{Convert.ToBase64String(Encoding.UTF8.GetBytes(svg))}";
+        using var bitmap = await RenderAsync($"<div style=\"width:40px;height:40px;background-image:url({imageUri});{style}\"></div>");
+
+        Assert.Equal(SKColors.Black, bitmap.GetPixel(blackX, 1));
+        Assert.Equal(SKColors.White, bitmap.GetPixel(whiteX, 1));
+    }
+
     [Fact]
+    [Trait("Category", "Visual")]
     public async Task RenderToPng_EnlargesIssue74ReproductionSmoothly()
     {
         const string imageUri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAAAAADFHGIkAAABmElEQVR42mWSvWtTcRiFn/feGxUEg6A1tdhKTUpLKRVBUKiLIIiDg66uOqtTR53EwX/A0tmPtoOWgDh0UCuFOJTqaotQGhBFmhQT7u/jONzECp7x4T3L+xwTAAoZRXxqAJgAYoJf/9JUZfLsQUJa3Eryaj0aLwrVBz/lJQlJXitj/M1IXV6SiZA+vxVg+ELVNte2gKe3QwryepekVOZaktRemKBEXV7E2D5tTH+TvHMdNa7PYAM/YsDpMenAtvIoOX04zNVawqwcMR815pVLclotky3XsRN7Qp9gqBNiny8qH4MVJWzApUMyfPbx2m724ma3dBlbJ2EHqlKf33AZZ1CTBIGxz0tgIBIqsGnhH84WVgGtwchvvS+TLSmXFMIkvBWxO2wsNY70uVMdO9YSTg+x0YvYYo+3awl35Yjx10lj6lxdHeectHuF9GgzBuT1hhK15a4k+VfjHOClfPH2uTvAxEzNvq5+Bp7c9xmFqNdD+6KOP5PvGZTX99lTBR68t12oLcYQUvYaGzsanDpf7o3B/ptPkgDwB6EqDyIL8KTxAAAAAElFTkSuQmCC";
