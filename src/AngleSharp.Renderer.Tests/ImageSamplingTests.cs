@@ -24,12 +24,25 @@ public sealed class ImageSamplingTests
         AssertSmoothEdge(bitmap, 19, 20);
     }
 
-    private static async Task<SKBitmap> RenderAsync(string body)
+    [Fact]
+    public async Task DownscaledBackgroundImageRetainsNearestSampling()
+    {
+        var imageUri = CreateEdgeImageDataUri();
+        var bitmap = await RenderAsync($"<div style=\"width:1px;height:1px;background-image:url({imageUri});background-size:1px 1px;background-repeat:no-repeat\"></div>", 1, 1);
+
+        using (bitmap)
+        {
+            var red = bitmap.GetPixel(0, 0).Red;
+            Assert.True(red is 0 or 255, $"Expected nearest-sampled edge color, got {red}.");
+        }
+    }
+
+    private static async Task<SKBitmap> RenderAsync(string body, int width = 40, int height = 40)
     {
         var device = new DefaultRenderDevice
         {
-            ViewPortWidth = 40,
-            ViewPortHeight = 40,
+            ViewPortWidth = width,
+            ViewPortHeight = height,
         };
         var context = BrowsingContext.New(Configuration.Default.WithCss().WithRenderDevice(device));
         var document = await context.OpenAsync(request => request.Content($"<html><body style=\"margin:0\">{body}</body></html>"));
