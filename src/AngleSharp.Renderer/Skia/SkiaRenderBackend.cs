@@ -1005,7 +1005,7 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
             deviceHeight >= image.Height &&
             (deviceWidth > image.Width + 1f || deviceHeight > image.Height + 1f);
         var sampling = isEnlarged
-            ? new SKSamplingOptions(SKCubicResampler.Mitchell)
+            ? new SKSamplingOptions(SKCubicResampler.CatmullRom)
             : new SKSamplingOptions(SKFilterMode.Nearest);
         paint.Shader = SKShader.CreateImage(image, tileX, tileY, sampling, CreateTileMatrix(image.Width, image.Height));
         return paint;
@@ -1506,7 +1506,7 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
         var isSmaller = deviceWidth < image.Width || deviceHeight < image.Height;
         return isSmaller
             ? new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Nearest)
-            : new SKSamplingOptions(SKCubicResampler.Mitchell);
+            : new SKSamplingOptions(SKCubicResampler.CatmullRom);
     }
 
     private const int MaxCachedTextPaints = 256;

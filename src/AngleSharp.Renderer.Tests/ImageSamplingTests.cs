@@ -55,6 +55,31 @@ public sealed class ImageSamplingTests
         AssertSmoothEdge(bitmap, 9, 10);
     }
 
+    [Fact]
+    public async Task RenderToPng_EnlargesIssue74ReproductionSmoothly()
+    {
+        const string imageUri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAAAAADFHGIkAAABmElEQVR42mWSvWtTcRiFn/feGxUEg6A1tdhKTUpLKRVBUKiLIIiDg66uOqtTR53EwX/A0tmPtoOWgDh0UCuFOJTqaotQGhBFmhQT7u/jONzECp7x4T3L+xwTAAoZRXxqAJgAYoJf/9JUZfLsQUJa3Eryaj0aLwrVBz/lJQlJXitj/M1IXV6SiZA+vxVg+ELVNte2gKe3QwryepekVOZaktRemKBEXV7E2D5tTH+TvHMdNa7PYAM/YsDpMenAtvIoOX04zNVawqwcMR815pVLclotky3XsRN7Qp9gqBNiny8qH4MVJWzApUMyfPbx2m724ma3dBlbJ2EHqlKf33AZZ1CTBIGxz0tgIBIqsGnhH84WVgGtwchvvS+TLSmXFMIkvBWxO2wsNY70uVMdO9YSTg+x0YvYYo+3awl35Yjx10lj6lxdHeectHuF9GgzBuT1hhK15a4k+VfjHOClfPH2uTvAxEzNvq5+Bp7c9xmFqNdD+6KOP5PvGZTX99lTBR68t12oLcYQUvYaGzsanDpf7o3B/ptPkgDwB6EqDyIL8KTxAAAAAElFTkSuQmCC";
+        var device = new DefaultRenderDevice
+        {
+            ViewPortWidth = 600,
+            ViewPortHeight = 300,
+        };
+        var context = BrowsingContext.New(Configuration.Default.WithCss().WithRenderDevice(device));
+        var document = await context.OpenAsync(request => request.Content($"""
+            <!doctype html>
+            <html>
+            <body>
+            <img width="192" height="192" src="{imageUri}">
+            </body>
+            </html>
+            """));
+        var image = new HtmlRenderer().RenderToPng(document, device);
+
+        VisualSnapshotVerifier.VerifyOrCreate(
+            snapshotName: "enlarges-image-issue-74.png",
+            actualPng: image.Data);
+    }
+
     private static async Task<SKBitmap> RenderAsync(string body, int width = 40, int height = 40)
     {
         var device = new DefaultRenderDevice
