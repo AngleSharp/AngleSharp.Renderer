@@ -17,21 +17,21 @@ public sealed class ImageSamplingTests
     }
 
     [Fact]
-    public async Task EnlargedBackgroundImageUsesSmoothSampling()
+    public async Task IntegerScaledBackgroundImageKeepsSharpEdges()
     {
         var imageUri = CreateEdgeImageDataUri();
         var bitmap = await RenderAsync($"<div style=\"width:40px;height:40px;background-image:url({imageUri});background-size:40px 40px;background-repeat:no-repeat\"></div>");
 
-        AssertSmoothEdge(bitmap, 19, 20);
+        AssertSharpEdge(bitmap, 19, 20);
     }
 
     [Fact]
-    public async Task BackgroundImageEnlargedByCanvasTransformUsesSmoothSampling()
+    public async Task IntegerScaledBackgroundImageEnlargedByCanvasTransformKeepsSharpEdges()
     {
         var imageUri = CreateEdgeImageDataUri();
         var bitmap = await RenderAsync($"<div style=\"width:2px;height:2px;background-image:url({imageUri});background-size:2px 2px;background-repeat:no-repeat;transform:scale(2);transform-origin:top left\"></div>");
 
-        AssertSmoothEdge(bitmap, 1, 1);
+        AssertSharpEdge(bitmap, 1, 2);
     }
 
     [Fact]
@@ -48,12 +48,12 @@ public sealed class ImageSamplingTests
     }
 
     [Fact]
-    public async Task EnlargedTiledBackgroundUsesSmoothSampling()
+    public async Task IntegerScaledTiledBackgroundKeepsSharpEdges()
     {
         var imageUri = CreateEdgeImageDataUri();
         var bitmap = await RenderAsync($"<div style=\"width:40px;height:40px;background-image:url({imageUri});background-size:20px 20px;background-repeat:space\"></div>");
 
-        AssertSmoothEdge(bitmap, 9, 10);
+        AssertSharpEdge(bitmap, 9, 10);
     }
 
     [Theory]
@@ -138,6 +138,15 @@ public sealed class ImageSamplingTests
         {
             var red = bitmap.GetPixel(x, y).Red;
             Assert.True(red > 0 && red < 255, $"Expected interpolated edge color, got {red}.");
+        }
+    }
+
+    private static void AssertSharpEdge(SKBitmap bitmap, int blackX, int whiteX)
+    {
+        using (bitmap)
+        {
+            Assert.Equal(0, bitmap.GetPixel(blackX, 1).Red);
+            Assert.Equal(255, bitmap.GetPixel(whiteX, 1).Red);
         }
     }
 }
