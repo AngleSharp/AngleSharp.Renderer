@@ -2,7 +2,7 @@
 
 Released on TBD.
 
-- Improved the smoothing of enlarged images, including CSS background images
+- Improved the smoothing of enlarged raster images
 - Fixed a percentage `min-width` inside a table cell widening the table beyond its specified width (#73)
 
 # 0.13.1

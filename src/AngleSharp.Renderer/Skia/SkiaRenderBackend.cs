@@ -997,14 +997,7 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
             return paint;
         }
 
-        var rasterImage = image!;
-        var isEnlarged = drawWidth >= rasterImage.Width &&
-            drawHeight >= rasterImage.Height &&
-            (drawWidth > rasterImage.Width + 1f || drawHeight > rasterImage.Height + 1f);
-        var sampling = isEnlarged
-            ? new SKSamplingOptions(SKCubicResampler.Mitchell)
-            : new SKSamplingOptions(SKFilterMode.Nearest);
-        paint.Shader = SKShader.CreateImage(rasterImage, tileX, tileY, sampling, CreateTileMatrix(rasterImage.Width, rasterImage.Height));
+        paint.Shader = SKShader.CreateImage(image!, tileX, tileY, new SKSamplingOptions(SKFilterMode.Nearest), CreateTileMatrix(image!.Width, image.Height));
         return paint;
 
         SKMatrix CreateTileMatrix(float width, float height) => new(
