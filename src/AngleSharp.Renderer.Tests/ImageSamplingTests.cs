@@ -1,0 +1,59 @@
+namespace AngleSharp.Renderer.Tests;
+
+using AngleSharp;
+using AngleSharp.Css;
+using SkiaSharp;
+
+public sealed class ImageSamplingTests
+{
+    [Fact]
+    public async Task EnlargedImageUsesSmoothSampling()
+    {
+        var imageUri = CreateEdgeImageDataUri();
+        var bitmap = await RenderAsync($"<img src=\"{imageUri}\" style=\"display:block;width:40px;height:40px\">");
+
+        AssertSmoothEdge(bitmap, 19, 20);
+    }
+
+    [Fact]
+    public async Task EnlargedBackgroundImageUsesSmoothSampling()
+    {
+        var imageUri = CreateEdgeImageDataUri();
+        var bitmap = await RenderAsync($"<div style=\"width:40px;height:40px;background-image:url({imageUri});background-size:40px 40px;background-repeat:no-repeat\"></div>");
+
+        AssertSmoothEdge(bitmap, 19, 20);
+    }
+
+    private static async Task<SKBitmap> RenderAsync(string body)
+    {
+        var device = new DefaultRenderDevice
+        {
+            ViewPortWidth = 40,
+            ViewPortHeight = 40,
+        };
+        var context = BrowsingContext.New(Configuration.Default.WithCss().WithRenderDevice(device));
+        var document = await context.OpenAsync(request => request.Content($"<html><body style=\"margin:0\">{body}</body></html>"));
+        var image = new HtmlRenderer().RenderToPng(document, device);
+        return SKBitmap.Decode(image.Data)!;
+    }
+
+    private static string CreateEdgeImageDataUri()
+    {
+        using var bitmap = new SKBitmap(2, 2);
+        bitmap.Erase(SKColors.Black);
+        bitmap.SetPixel(1, 0, SKColors.White);
+        bitmap.SetPixel(1, 1, SKColors.White);
+        using var image = SKImage.FromBitmap(bitmap);
+        using var encoded = image.Encode(SKEncodedImageFormat.Png, 100);
+        return $"data:image/png;base64,{Convert.ToBase64String(encoded.ToArray())}";
+    }
+
+    private static void AssertSmoothEdge(SKBitmap bitmap, int x, int y)
+    {
+        using (bitmap)
+        {
+            var red = bitmap.GetPixel(x, y).Red;
+            Assert.True(red > 0 && red < 255, $"Expected interpolated edge color, got {red}.");
+        }
+    }
+}

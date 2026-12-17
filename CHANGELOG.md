@@ -1,3 +1,9 @@
+# 0.13.2
+
+Released on TBD.
+
+- Improved the smoothing of enlarged images, including CSS background images
+
 # 0.13.1
 
 Released on Wednesday, December 16 2026.
