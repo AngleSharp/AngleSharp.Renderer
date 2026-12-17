@@ -844,7 +844,7 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
             return;
         }
 
-        using var paint = CreateFillPaint(command.Paint, command.PaintArea ?? command.Rect);
+        using var paint = CreateFillPaint(command.Paint, command.PaintArea ?? command.Rect, canvas.TotalMatrix);
 
         var rect = new SKRect(
             command.Rect.X,
@@ -924,7 +924,7 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
         new SKPoint(radii.BottomLeftX, radii.BottomLeftY),
     ];
 
-    private static SKPaint CreateFillPaint(RenderPaint paint, RenderRect rect)
+    private static SKPaint CreateFillPaint(RenderPaint paint, RenderRect rect, SKMatrix matrix)
     {
         return paint switch
         {
@@ -934,12 +934,12 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
                 IsAntialias = true,
                 Style = SKPaintStyle.Fill,
             },
-            RenderGradientPaint { Tile: { } tile } gradientPaint => CreateTiledPaint(gradientPaint, rect, tile.Size, tile.PositionX, tile.PositionY, tile.RepeatX, tile.RepeatY),
+            RenderGradientPaint { Tile: { } tile } gradientPaint => CreateTiledPaint(gradientPaint, rect, tile.Size, tile.PositionX, tile.PositionY, tile.RepeatX, tile.RepeatY, matrix),
             RenderGradientPaint gradientPaint => CreateGradientPaint(gradientPaint.Gradient, rect),
             RenderImagePaint imagePaint when imagePaint.EffectiveRepeatX is RenderBackgroundRepeat.Space or RenderBackgroundRepeat.Round ||
                                              imagePaint.EffectiveRepeatY is RenderBackgroundRepeat.Space or RenderBackgroundRepeat.Round =>
-                CreateTiledPaint(imagePaint, rect, imagePaint.Size, imagePaint.PositionX, imagePaint.PositionY, imagePaint.EffectiveRepeatX, imagePaint.EffectiveRepeatY),
-            RenderImagePaint imagePaint => CreateImagePaint(imagePaint, rect),
+                CreateTiledPaint(imagePaint, rect, imagePaint.Size, imagePaint.PositionX, imagePaint.PositionY, imagePaint.EffectiveRepeatX, imagePaint.EffectiveRepeatY, matrix),
+            RenderImagePaint imagePaint => CreateImagePaint(imagePaint, rect, matrix),
             _ => throw new NotSupportedException($"Unsupported paint type: {paint.GetType().Name}"),
         };
     }
@@ -954,7 +954,7 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
     /// (the same "local space maps directly into world space" behavior already verified for the
     /// gradient shaders above).
     /// </summary>
-    private static SKPaint CreateImagePaint(RenderImagePaint imagePaint, RenderRect rect)
+    private static SKPaint CreateImagePaint(RenderImagePaint imagePaint, RenderRect rect, SKMatrix matrix)
     {
         var paint = new SKPaint
         {
@@ -997,7 +997,17 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
             return paint;
         }
 
-        paint.Shader = SKShader.CreateImage(image!, tileX, tileY, new SKSamplingOptions(SKFilterMode.Nearest), CreateTileMatrix(image!.Width, image.Height));
+        var scaleX = MathF.Sqrt((matrix.ScaleX * matrix.ScaleX) + (matrix.SkewY * matrix.SkewY));
+        var scaleY = MathF.Sqrt((matrix.SkewX * matrix.SkewX) + (matrix.ScaleY * matrix.ScaleY));
+        var deviceWidth = drawWidth * scaleX;
+        var deviceHeight = drawHeight * scaleY;
+        var isEnlarged = deviceWidth >= image!.Width &&
+            deviceHeight >= image.Height &&
+            (deviceWidth > image.Width + 1f || deviceHeight > image.Height + 1f);
+        var sampling = isEnlarged
+            ? new SKSamplingOptions(SKCubicResampler.Mitchell)
+            : new SKSamplingOptions(SKFilterMode.Nearest);
+        paint.Shader = SKShader.CreateImage(image, tileX, tileY, sampling, CreateTileMatrix(image.Width, image.Height));
         return paint;
 
         SKMatrix CreateTileMatrix(float width, float height) => new(

@@ -16,16 +16,21 @@ public sealed class ImageSamplingTests
     }
 
     [Fact]
-    public async Task EnlargedBackgroundImageRetainsSharpSampling()
+    public async Task EnlargedBackgroundImageUsesSmoothSampling()
     {
         var imageUri = CreateEdgeImageDataUri();
         var bitmap = await RenderAsync($"<div style=\"width:40px;height:40px;background-image:url({imageUri});background-size:40px 40px;background-repeat:no-repeat\"></div>");
 
-        using (bitmap)
-        {
-            var red = bitmap.GetPixel(19, 20).Red;
-            Assert.True(red is 0 or 255, $"Expected a sharp edge, got interpolated color {red}.");
-        }
+        AssertSmoothEdge(bitmap, 19, 20);
+    }
+
+    [Fact]
+    public async Task BackgroundImageEnlargedByCanvasTransformUsesSmoothSampling()
+    {
+        var imageUri = CreateEdgeImageDataUri();
+        var bitmap = await RenderAsync($"<div style=\"width:2px;height:2px;background-image:url({imageUri});background-size:2px 2px;background-repeat:no-repeat;transform:scale(2);transform-origin:top left\"></div>");
+
+        AssertSmoothEdge(bitmap, 1, 1);
     }
 
     [Fact]
@@ -42,16 +47,12 @@ public sealed class ImageSamplingTests
     }
 
     [Fact]
-    public async Task EnlargedTiledBackgroundRetainsSharpSampling()
+    public async Task EnlargedTiledBackgroundUsesSmoothSampling()
     {
         var imageUri = CreateEdgeImageDataUri();
         var bitmap = await RenderAsync($"<div style=\"width:40px;height:40px;background-image:url({imageUri});background-size:20px 20px;background-repeat:space\"></div>");
 
-        using (bitmap)
-        {
-            var red = bitmap.GetPixel(9, 10).Red;
-            Assert.True(red is 0 or 255, $"Expected a sharp tiled edge, got interpolated color {red}.");
-        }
+        AssertSmoothEdge(bitmap, 9, 10);
     }
 
     private static async Task<SKBitmap> RenderAsync(string body, int width = 40, int height = 40)
