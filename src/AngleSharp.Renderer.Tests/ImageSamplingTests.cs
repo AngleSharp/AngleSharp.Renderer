@@ -41,6 +41,19 @@ public sealed class ImageSamplingTests
         }
     }
 
+    [Fact]
+    public async Task EnlargedTiledBackgroundRetainsSharpSampling()
+    {
+        var imageUri = CreateEdgeImageDataUri();
+        var bitmap = await RenderAsync($"<div style=\"width:40px;height:40px;background-image:url({imageUri});background-size:20px 20px;background-repeat:space\"></div>");
+
+        using (bitmap)
+        {
+            var red = bitmap.GetPixel(9, 10).Red;
+            Assert.True(red is 0 or 255, $"Expected a sharp tiled edge, got interpolated color {red}.");
+        }
+    }
+
     private static async Task<SKBitmap> RenderAsync(string body, int width = 40, int height = 40)
     {
         var device = new DefaultRenderDevice

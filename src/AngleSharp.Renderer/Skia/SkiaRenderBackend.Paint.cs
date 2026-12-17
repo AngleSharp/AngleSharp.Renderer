@@ -92,7 +92,7 @@ public sealed partial class SkiaRenderBackend
         if (image is not null)
         {
             using var imagePaintForTile = new SKPaint { IsAntialias = true };
-            tileCanvas.DrawImage(image, tileRect, GetImageSamplingOptions(image, tileRect, SKMatrix.Identity), imagePaintForTile);
+            tileCanvas.DrawImage(image, tileRect, new SKSamplingOptions(SKFilterMode.Nearest), imagePaintForTile);
         }
         else if (content is RenderGradientPaint gradientPaint)
         {
