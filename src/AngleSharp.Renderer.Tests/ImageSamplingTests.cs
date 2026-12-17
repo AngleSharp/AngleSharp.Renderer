@@ -35,7 +35,7 @@ public sealed class ImageSamplingTests
     }
 
     [Fact]
-    public async Task DownscaledBackgroundImageRetainsNearestSampling()
+    public async Task DownscaledBackgroundImageUsesSmoothSampling()
     {
         var imageUri = CreateEdgeImageDataUri();
         var bitmap = await RenderAsync($"<div style=\"width:1px;height:1px;background-image:url({imageUri});background-size:1px 1px;background-repeat:no-repeat\"></div>", 1, 1);
@@ -43,7 +43,7 @@ public sealed class ImageSamplingTests
         using (bitmap)
         {
             var red = bitmap.GetPixel(0, 0).Red;
-            Assert.True(red is 0 or 255, $"Expected nearest-sampled edge color, got {red}.");
+            Assert.True(red is > 0 and < 255, $"Expected interpolated edge color, got {red}.");
         }
     }
 
