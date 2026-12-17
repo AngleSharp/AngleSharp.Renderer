@@ -15,6 +15,8 @@ public sealed class TableLayoutTests
     private static readonly RenderColor Green = new(0, 255, 0);
     private static readonly RenderColor Blue = new(0, 0, 255);
     private static readonly RenderColor Yellow = new(255, 255, 0);
+    private static readonly RenderColor LightBlue = new(173, 216, 230);
+    private static readonly RenderColor Orange = new(255, 165, 0);
 
     [Fact]
     public async Task BorderSpacing_SeparatesCellsFromEachOtherAndFromThePaddingEdge()
@@ -49,6 +51,24 @@ public sealed class TableLayoutTests
             """);
 
         Assert.Equal(expectedWidth, SingleFill(displayList, Yellow).Rect.Width, precision: 2);
+    }
+
+    [Fact]
+    public async Task PercentageMinWidthInsideCell_DoesNotWidenItsTable()
+    {
+        var displayList = await LayoutAsync("""
+            <table style="width:300px; border-spacing:0; background-color:#add8e6"><tr><td style="padding:10px 40px">
+              <table style="width:100%; min-width:100%; border-spacing:0; background-color:#ffa500"><tr>
+                <td style="text-align:right">Right</td>
+              </tr></table>
+            </td></tr></table>
+            """);
+
+        Assert.Equal(300f, SingleFill(displayList, LightBlue).Rect.Width, precision: 2);
+        var innerTable = SingleFill(displayList, Orange).Rect;
+        Assert.Equal(40f, innerTable.X, precision: 2);
+        Assert.Equal(220f, innerTable.Width, precision: 2);
+        Assert.True(SingleText(displayList, "Right").X > innerTable.X + innerTable.Width / 2f);
     }
 
     [Fact]
