@@ -37,7 +37,9 @@ public sealed partial class SkiaRenderBackend
         RenderBackgroundPositionComponent positionX,
         RenderBackgroundPositionComponent positionY,
         RenderBackgroundRepeat repeatX,
-        RenderBackgroundRepeat repeatY)
+        RenderBackgroundRepeat repeatY,
+        SKMatrix matrix,
+        bool crispRasterBackground)
     {
         var paint = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Fill };
 
@@ -92,7 +94,10 @@ public sealed partial class SkiaRenderBackend
         if (image is not null)
         {
             using var imagePaintForTile = new SKPaint { IsAntialias = true };
-            tileCanvas.DrawImage(image, tileRect, GetImageSamplingOptions(image, tileRect, SKMatrix.Identity), imagePaintForTile);
+            var sampling = crispRasterBackground
+                ? new SKSamplingOptions(SKFilterMode.Nearest)
+                : GetImageSamplingOptions(image, tileRect, matrix);
+            tileCanvas.DrawImage(image, tileRect, sampling, imagePaintForTile);
         }
         else if (content is RenderGradientPaint gradientPaint)
         {
@@ -427,7 +432,7 @@ public sealed partial class SkiaRenderBackend
                 continue;
             }
 
-            using var paint = CreateFillPaint(layer.Paint, layer.PaintArea);
+            using var paint = CreateFillPaint(layer.Paint, layer.PaintArea, canvas.TotalMatrix, crispRasterBackground: false);
 
             if (layer.UseLuminance)
             {

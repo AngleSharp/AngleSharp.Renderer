@@ -844,7 +844,7 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
             return;
         }
 
-        using var paint = CreateFillPaint(command.Paint, command.PaintArea ?? command.Rect);
+        using var paint = CreateFillPaint(command.Paint, command.PaintArea ?? command.Rect, canvas.TotalMatrix, crispRasterBackground: true);
 
         var rect = new SKRect(
             command.Rect.X,
@@ -924,7 +924,7 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
         new SKPoint(radii.BottomLeftX, radii.BottomLeftY),
     ];
 
-    private static SKPaint CreateFillPaint(RenderPaint paint, RenderRect rect)
+    private static SKPaint CreateFillPaint(RenderPaint paint, RenderRect rect, SKMatrix matrix, bool crispRasterBackground)
     {
         return paint switch
         {
@@ -934,12 +934,12 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
                 IsAntialias = true,
                 Style = SKPaintStyle.Fill,
             },
-            RenderGradientPaint { Tile: { } tile } gradientPaint => CreateTiledPaint(gradientPaint, rect, tile.Size, tile.PositionX, tile.PositionY, tile.RepeatX, tile.RepeatY),
+            RenderGradientPaint { Tile: { } tile } gradientPaint => CreateTiledPaint(gradientPaint, rect, tile.Size, tile.PositionX, tile.PositionY, tile.RepeatX, tile.RepeatY, matrix, crispRasterBackground),
             RenderGradientPaint gradientPaint => CreateGradientPaint(gradientPaint.Gradient, rect),
             RenderImagePaint imagePaint when imagePaint.EffectiveRepeatX is RenderBackgroundRepeat.Space or RenderBackgroundRepeat.Round ||
                                              imagePaint.EffectiveRepeatY is RenderBackgroundRepeat.Space or RenderBackgroundRepeat.Round =>
-                CreateTiledPaint(imagePaint, rect, imagePaint.Size, imagePaint.PositionX, imagePaint.PositionY, imagePaint.EffectiveRepeatX, imagePaint.EffectiveRepeatY),
-            RenderImagePaint imagePaint => CreateImagePaint(imagePaint, rect),
+                CreateTiledPaint(imagePaint, rect, imagePaint.Size, imagePaint.PositionX, imagePaint.PositionY, imagePaint.EffectiveRepeatX, imagePaint.EffectiveRepeatY, matrix, crispRasterBackground),
+            RenderImagePaint imagePaint => CreateImagePaint(imagePaint, rect, matrix, crispRasterBackground),
             _ => throw new NotSupportedException($"Unsupported paint type: {paint.GetType().Name}"),
         };
     }
@@ -954,7 +954,7 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
     /// (the same "local space maps directly into world space" behavior already verified for the
     /// gradient shaders above).
     /// </summary>
-    private static SKPaint CreateImagePaint(RenderImagePaint imagePaint, RenderRect rect)
+    private static SKPaint CreateImagePaint(RenderImagePaint imagePaint, RenderRect rect, SKMatrix matrix, bool crispRasterBackground)
     {
         var paint = new SKPaint
         {
@@ -997,7 +997,11 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
             return paint;
         }
 
-        paint.Shader = SKShader.CreateImage(image, tileX, tileY, new SKSamplingOptions(SKFilterMode.Nearest), CreateTileMatrix(image!.Width, image.Height));
+        var bitmap = image!;
+        var sampling = crispRasterBackground
+            ? GetBackgroundImageSamplingOptions(bitmap, new SKRect(0f, 0f, drawWidth, drawHeight), matrix)
+            : GetImageSamplingOptions(bitmap, new SKRect(0f, 0f, drawWidth, drawHeight), matrix);
+        paint.Shader = SKShader.CreateImage(bitmap, tileX, tileY, sampling, CreateTileMatrix(bitmap.Width, bitmap.Height));
         return paint;
 
         SKMatrix CreateTileMatrix(float width, float height) => new(
@@ -1496,7 +1500,25 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
         var isSmaller = deviceWidth < image.Width || deviceHeight < image.Height;
         return isSmaller
             ? new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Nearest)
-            : new SKSamplingOptions(SKFilterMode.Nearest);
+            : new SKSamplingOptions(SKCubicResampler.Mitchell);
+    }
+
+    private static SKSamplingOptions GetBackgroundImageSamplingOptions(SKImage image, SKRect destination, SKMatrix matrix)
+    {
+        var scaleX = Math.Sqrt((matrix.ScaleX * matrix.ScaleX) + (matrix.SkewY * matrix.SkewY));
+        var scaleY = Math.Sqrt((matrix.ScaleY * matrix.ScaleY) + (matrix.SkewX * matrix.SkewX));
+        var sourceScaleX = destination.Width * scaleX / image.Width;
+        var sourceScaleY = destination.Height * scaleY / image.Height;
+
+        if (IsIntegerMagnification(sourceScaleX) && IsIntegerMagnification(sourceScaleY))
+        {
+            return new SKSamplingOptions(SKFilterMode.Nearest);
+        }
+
+        return GetImageSamplingOptions(image, destination, matrix);
+
+        static bool IsIntegerMagnification(double scale) =>
+            scale >= 1d && Math.Abs(scale - Math.Round(scale)) < 0.001d;
     }
 
     private const int MaxCachedTextPaints = 256;
