@@ -103,6 +103,26 @@ public sealed class CanvasRenderingServiceTests
         Assert.Equal(new RenderColor(255, 0, 0), GetPixel(next.Rasterize(), 20, 15));
     }
 
+    [Fact]
+    public async Task ACanvasInABlurredBoxIsNotKeptWithItsLayer()
+    {
+        var (document, harness) = await OpenScriptedAsync("<div style='filter: blur(2px)'><canvas id='c' width='40' height='30'></canvas></div>");
+        var canvas = (IHtmlCanvasElement)document.GetElementById("c")!;
+        var context = Assert.IsType<Canvas2DRenderingContext>(canvas.GetContext("2d"));
+
+        // (the layer of a filter painted again as it was is kept, see FilterLayerTests)
+        foreach (var (color, expected) in new[] { ("#0000ff", new RenderColor(0, 0, 255)), ("#00ff00", new RenderColor(0, 255, 0)), ("#ff0000", new RenderColor(255, 0, 0)) })
+        {
+            context.FillStyle = color;
+            context.FillRect(0d, 0d, 40d, 30d);
+            var frame = harness.UpdateFrame() ?? harness.PrepareFrame();
+
+            Assert.Equal(expected, GetPixel(frame.Rasterize(), 20, 15));
+            Assert.Equal(expected, GetPixel(frame.Rasterize(), 20, 15));
+            Assert.Equal(expected, GetPixel(frame.Rasterize(), 20, 15));
+        }
+    }
+
     private static readonly DefaultRenderDevice Device = new() { ViewPortWidth = 200, ViewPortHeight = 100, FontSize = 16 };
 
     private static async Task<(IDocument Document, IDomHarness Harness)> OpenScriptedAsync(string body)

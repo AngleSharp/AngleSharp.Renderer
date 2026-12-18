@@ -22,6 +22,24 @@ public sealed partial class SkiaRenderBackend
 
         /// <summary>Open mask scopes; each one's layers are applied when its scope is popped.</summary>
         public Stack<PushMaskCommand> Masks { get; } = new();
+
+        /// <summary>If the layer of a filter is kept, which is not worth it for one inside such a layer.</summary>
+        public bool KeepsFilterLayers { get; init; } = true;
+
+        /// <summary>The command drawn with the opacity of the scope it is alone in, instead of into a layer.</summary>
+        public (RenderCommand Command, byte Alpha)? Faded { get; set; }
+
+        /// <summary>Gets the opacity the command is to be drawn with.</summary>
+        public byte TakeAlpha(RenderCommand command)
+        {
+            if (Faded is not { } faded || !ReferenceEquals(faded.Command, command))
+            {
+                return byte.MaxValue;
+            }
+
+            Faded = null;
+            return faded.Alpha;
+        }
     }
 
     /// <summary>
@@ -450,7 +468,8 @@ public sealed partial class SkiaRenderBackend
     /// `backdrop-filter`: what is already painted behind the rounded rect is read back from the
     /// surface, filtered, and drawn over itself, clipped to the rect. SkiaSharp 2.x has no
     /// backdrop save-layer, so the backdrop is what has reached the surface: content inside a
-    /// still-open ancestor layer (an `opacity` group, say) is not part of it.
+    /// still-open ancestor layer (an `opacity` group, say) is not part of it. The result is kept as
+    /// long as it looks the same behind the box (see <see cref="Backdrop"/>).
     /// </summary>
     private static void DrawBackdropFilter(SKCanvas canvas, SKSurface surface, DrawBackdropFilterCommand command)
     {
@@ -491,6 +510,7 @@ public sealed partial class SkiaRenderBackend
             return;
         }
 
+        var filtered = s_backdrops.GetValue(command, static _ => new Backdrop()).Filter(snapshot, bounds, filter);
         canvas.Save();
 
         using (var clip = new SKRoundRect())
@@ -501,8 +521,17 @@ public sealed partial class SkiaRenderBackend
 
         // The clip stays in place, but the snapshot is in device pixels.
         canvas.ResetMatrix();
-        using var paint = new SKPaint { ImageFilter = filter };
-        canvas.DrawImage(snapshot, bounds.Left, bounds.Top, new SKSamplingOptions(SKFilterMode.Linear), paint);
+
+        if (filtered is not null)
+        {
+            canvas.DrawImage(filtered, bounds.Left, bounds.Top, new SKSamplingOptions(SKFilterMode.Nearest));
+        }
+        else
+        {
+            using var paint = new SKPaint { ImageFilter = filter };
+            canvas.DrawImage(snapshot, bounds.Left, bounds.Top, new SKSamplingOptions(SKFilterMode.Linear), paint);
+        }
+
         canvas.Restore();
     }
 }

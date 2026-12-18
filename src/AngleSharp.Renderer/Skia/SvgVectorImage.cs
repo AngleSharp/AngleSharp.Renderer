@@ -8,7 +8,7 @@ using SkiaSharp;
 /// resolution it ends up at is what keeps it sharp, as no sampling of a raster many times larger
 /// or smaller can match that.
 /// </summary>
-internal sealed class SvgVectorImage
+internal sealed class SvgVectorImage : RasterBudget.IOwner
 {
     // The PNG is only for those reading RenderedImage.Data, as this backend paints the vectors.
     // Rasterizing at natural size only would look sharp at 1:1 but blur once it is scaled up to a
@@ -19,10 +19,8 @@ internal sealed class SvgVectorImage
     // Rasters of the sizes the image was last painted at. A replay costs about as much as building
     // one and drawing a built one next to nothing, so a repaint (scrolling, animations) or another
     // use of an icon does not pay for the vectors again. How much all images keep together is up
-    // to SvgRasterBudget; the limit per image keeps one animating its size from taking all of it.
+    // to RasterBudget; the limit per image keeps one animating its size from taking all of it.
     private const int MaxCachedRasters = 4;
-    private const long BytesPerPixel = 4L;
-    private const long MaxCachedRasterPixels = 2048L * 2048L;
     private const int MaxCachedShaders = 4;
 
     // Sizes and positions of a raster in 1/64 device pixels: exact floats would differ in their
@@ -30,7 +28,7 @@ internal sealed class SvgVectorImage
     private const float PlacementUnitsPerPixel = 64f;
 
     private readonly Lazy<byte[]> _png;
-    private readonly List<(RasterPlacement Placement, SKImage Raster, SvgRasterBudget.Ticket Ticket)> _rasters = [];
+    private readonly List<(RasterPlacement Placement, SKImage Raster, RasterBudget.Ticket Ticket)> _rasters = [];
     private readonly List<(TileShape Shape, SKShader Shader)> _shaders = [];
 
     // where the viewBox is in the picture and how it fits into another viewport, if it has one
@@ -105,14 +103,17 @@ internal sealed class SvgVectorImage
     }
 
     /// <summary>
-    /// Paints the image into <paramref name="destination"/>.
+    /// Paints the image into <paramref name="destination"/>, faded as a whole by
+    /// <paramref name="alpha"/>.
     /// </summary>
-    public void Draw(SKCanvas canvas, SKRect destination)
+    public void Draw(SKCanvas canvas, SKRect destination, byte alpha = byte.MaxValue)
     {
         if (canvas.QuickReject(destination))
         {
             return;
         }
+
+        using var paint = new SKPaint { Color = SKColors.Black.WithAlpha(alpha) };
 
         if (TryGetPlacement(canvas.TotalMatrix, destination, out var placement, out var originX, out var originY))
         {
@@ -126,6 +127,12 @@ internal sealed class SvgVectorImage
                 var placedWidth = placement.Width / PlacementUnitsPerPixel;
                 var placedHeight = placement.Height / PlacementUnitsPerPixel;
                 canvas.ClipRect(new SKRect(0f, 0f, placedWidth, placedHeight), antialias: true);
+
+                if (alpha != byte.MaxValue)
+                {
+                    canvas.SaveLayer(new SKRect(0f, 0f, placedWidth, placedHeight), paint);
+                }
+
                 var placedMapping = MapInto(placedWidth, placedHeight);
                 canvas.Concat(in placedMapping);
                 canvas.DrawPicture(Picture);
@@ -137,7 +144,7 @@ internal sealed class SvgVectorImage
             {
                 canvas.Save();
                 canvas.SetMatrix(SKMatrix.Identity);
-                canvas.DrawImage(raster, originX, originY, new SKSamplingOptions(SKFilterMode.Linear));
+                canvas.DrawImage(raster, originX, originY, new SKSamplingOptions(SKFilterMode.Linear), paint);
                 canvas.Restore();
                 return;
             }
@@ -145,6 +152,12 @@ internal sealed class SvgVectorImage
 
         var count = canvas.Save();
         canvas.ClipRect(destination, antialias: true);
+
+        if (alpha != byte.MaxValue)
+        {
+            canvas.SaveLayer(destination, paint);
+        }
+
         canvas.Translate(destination.Left, destination.Top);
         var mapping = MapInto(destination.Width, destination.Height);
         canvas.Concat(in mapping);
@@ -219,7 +232,7 @@ internal sealed class SvgVectorImage
         originY = (int)Math.Floor(top / PlacementUnitsPerPixel);
         placement = new RasterPlacement((int)(left - (originX * unit)), (int)(top - (originY * unit)), width, height);
 
-        return (long)placement.PixelWidth * placement.PixelHeight <= MaxCachedRasterPixels;
+        return (long)placement.PixelWidth * placement.PixelHeight <= RasterBudget.MaxRasterPixels;
     }
 
     /// <summary>
@@ -231,7 +244,7 @@ internal sealed class SvgVectorImage
     private SKImage? GetOrCreateRaster(RasterPlacement placement)
     {
         SKImage? raster;
-        List<SvgRasterBudget.Ticket> evicted;
+        List<RasterBudget.Ticket> evicted;
 
         lock (_rasters)
         {
@@ -243,7 +256,7 @@ internal sealed class SvgVectorImage
                 var entry = _rasters[index];
                 _rasters.RemoveAt(index);
                 _rasters.Add(entry);
-                SvgRasterBudget.Touch(entry.Ticket);
+                RasterBudget.Touch(entry.Ticket);
                 return entry.Raster;
             }
 
@@ -257,27 +270,20 @@ internal sealed class SvgVectorImage
             if (_rasters.Count == MaxCachedRasters)
             {
                 // not disposed: another thread may be drawing it, the finalizer takes care of it
-                SvgRasterBudget.Remove(_rasters[0].Ticket);
+                RasterBudget.Remove(_rasters[0].Ticket);
                 _rasters.RemoveAt(0);
             }
 
-            var ticket = new SvgRasterBudget.Ticket(this, placement.PixelWidth * placement.PixelHeight * BytesPerPixel);
+            var ticket = new RasterBudget.Ticket(this, placement.PixelWidth, placement.PixelHeight);
             _rasters.Add((placement, raster, ticket));
-            evicted = SvgRasterBudget.Add(ticket);
+            evicted = RasterBudget.Add(ticket);
         }
 
-        foreach (var ticket in evicted)
-        {
-            if (ticket.Owner.TryGetTarget(out var owner))
-            {
-                owner.DropRaster(ticket);
-            }
-        }
-
+        RasterBudget.Drop(evicted);
         return raster;
     }
 
-    private void DropRaster(SvgRasterBudget.Ticket ticket)
+    void RasterBudget.IOwner.DropRaster(RasterBudget.Ticket ticket)
     {
         lock (_rasters)
         {

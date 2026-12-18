@@ -90,6 +90,11 @@ internal sealed class CssAnimationTracker
     private bool _isFirstFrame = true;
     private Dictionary<(IDocument Document, string Name), IReadOnlyList<CssKeyframeStop>?>? _frameKeyframes;
 
+    // Where the keyframes of a name were found, also between frames: scripts read computed styles
+    // all the time, e.g. for each scroll event, and searching every rule of the page for them took
+    // longer than computing the style. Checked when used (see IsInPlace).
+    private readonly Dictionary<(IDocument Document, string Name), (ICssKeyframesRule Rule, ICssStyleSheet Sheet, int RuleCount)> _keyframesRules = [];
+
     // A pseudo-element is a new object for every render tree, so its animations are kept for the
     // first one seen of its host and name: else each layout would start them anew (a spinner made
     // of ::before and ::after would never turn).
@@ -110,6 +115,7 @@ internal sealed class CssAnimationTracker
         _playingPseudoAnimations = [];
         _frameSpecs = [];
         _frameKeyframes = [];
+        _keyframesRules.Clear();
         _isFirstFrame = document is null || !_paintedDocuments.Contains(document);
         ForgetDisconnectedElements();
         return new FrameScope(this, document);
@@ -219,6 +225,13 @@ internal sealed class CssAnimationTracker
 
         return false;
     }
+
+    /// <summary>
+    /// Gets if an animation seen so far animates a custom property, i.e. if computed styles change
+    /// as time passes (pseudo-elements get none, see IAnimatedValueProvider).
+    /// </summary>
+    public bool AnimatesCustomProperties => _trackedNames.Any(tracked => tracked.Value.Any(name =>
+        GetKeyframeStops(tracked.Key, name) is { } stops && stops.Any(static stop => stop.PropertyValues.Keys.Any(IsCustomProperty))));
 
     private bool IsPaused((IElement Element, string Name) key) =>
         _pausedNames.Contains(key);
@@ -563,6 +576,12 @@ internal sealed class CssAnimationTracker
     {
         element = GetStableElement(element);
 
+        // most animations have none, which is told faster than what the animations are
+        if (!SplitAnimationNames(declared).Any(name => FindKeyframesRule(element, name.Trim()) is { } rule && rule.Rules.OfType<ICssKeyframeRule>().Any(static keyframe => keyframe.Style.Any(static property => IsCustomProperty(property.Name)))))
+        {
+            return;
+        }
+
         foreach (var spec in ParseAnimationSpecs(declared))
         {
             if (GetKeyframeStops(element, spec.Name) is not { Count: > 0 } stops)
@@ -802,15 +821,41 @@ internal sealed class CssAnimationTracker
         return interpolate is not null ? interpolate(lowerValue, upperValue, subT) : CssValueInterpolation.Interpolate(property, lowerValue, upperValue, subT);
     }
 
-    private static IReadOnlyList<CssKeyframeStop>? FindKeyframeStops(IElement element, string name)
+    private ICssKeyframesRule? FindKeyframesRule(IElement element, string name)
     {
-        var keyframesRule = element.Owner?.StyleSheets
-            .OfType<ICssStyleSheet>()
-            .SelectMany(sheet => sheet.Rules)
-            .OfType<ICssKeyframesRule>()
-            .FirstOrDefault(rule => string.Equals(rule.Name, name, StringComparison.Ordinal));
+        if (element.Owner is not { } document)
+        {
+            return null;
+        }
 
-        if (keyframesRule is null)
+        if (_keyframesRules.TryGetValue((document, name), out var found) && IsInPlace(found))
+        {
+            return found.Rule;
+        }
+
+        foreach (var sheet in document.StyleSheets.OfType<ICssStyleSheet>())
+        {
+            foreach (var rule in sheet.Rules)
+            {
+                if (rule is ICssKeyframesRule keyframes && string.Equals(keyframes.Name, name, StringComparison.Ordinal))
+                {
+                    _keyframesRules[(document, name)] = (keyframes, sheet, sheet.Rules.Length);
+                    return keyframes;
+                }
+            }
+        }
+
+        return null;
+
+        // the sheet is (still) the one of its element, with the rule in it
+        static bool IsInPlace((ICssKeyframesRule Rule, ICssStyleSheet Sheet, int RuleCount) found) =>
+            found.Sheet.OwnerNode is ILinkStyle owner && ReferenceEquals(owner.Sheet, found.Sheet) && found.Sheet.OwnerNode.IsConnected() &&
+            found.Sheet.Rules.Length == found.RuleCount && ReferenceEquals(found.Rule.Owner, found.Sheet);
+    }
+
+    private IReadOnlyList<CssKeyframeStop>? FindKeyframeStops(IElement element, string name)
+    {
+        if (FindKeyframesRule(element, name) is not { } keyframesRule)
         {
             return null;
         }
@@ -883,9 +928,7 @@ internal sealed class CssAnimationTracker
     /// </summary>
     private static List<CssAnimationSpec> ParseAnimationSpecs(ICssStyleDeclaration style)
     {
-        var nameList = HtmlRenderer.SplitTopLevelCommaList(style.GetPropertyValue("animation-name"))
-            .Where(n => !n.Trim().Equals("none", StringComparison.OrdinalIgnoreCase))
-            .ToArray();
+        var nameList = SplitAnimationNames(style);
 
         if (nameList.Length == 0)
         {
@@ -918,6 +961,9 @@ internal sealed class CssAnimationTracker
 
         return result;
     }
+
+    private static string[] SplitAnimationNames(ICssStyleDeclaration style) =>
+        [.. HtmlRenderer.SplitTopLevelCommaList(style.GetPropertyValue("animation-name")).Where(static name => !name.Trim().Equals("none", StringComparison.OrdinalIgnoreCase))];
 
     // Cycles a shorter list against a longer one per spec; an empty list (the property was never
     // set at all) falls back to the caller-supplied initial value.

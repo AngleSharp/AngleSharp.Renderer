@@ -251,6 +251,7 @@ public sealed partial class HtmlRenderer
         LayoutContext context,
         float maxY,
         bool isPlain,
+        bool isItem,
         float containingHeight,
         float positionedContainingX,
         float positionedContainingY,
@@ -261,8 +262,9 @@ public sealed partial class HtmlRenderer
 
         var isInFlow = hasBox && !IsOutOfFlowPositioned(styleMap);
 
-        // a float or sticky box of a chained block passes the entries on to its content, as an item does (see RecordLink)
-        if (hasBox && capture.Links is { } links && (IsFloated(styleMap) || IsStickyPositioned(styleMap)))
+        // a float or sticky box of a chained block passes the entries on to its content, as an item
+        // does (a sticky one, too: its container decided on it already, see RecordLink)
+        if (hasBox && !isItem && capture.Links is { } links && (IsFloated(styleMap) || IsStickyPositioned(styleMap)))
         {
             if (isPlain && node.Parent is ElementRenderNode floatParent && IsChained(capture, floatParent))
             {
@@ -310,7 +312,10 @@ public sealed partial class HtmlRenderer
             positionedContainingWidth,
             positionedContainingHeight,
             deferContainer,
-            hasBox);
+            hasBox,
+            // its static position is below the margin of the block before it
+            PreviousBlockMarginBottom: previousBlockMarginBottom,
+            SuppressNextBlockTopMargin: suppressNextBlockTopMargin);
     }
 
     /// <summary>
@@ -335,7 +340,8 @@ public sealed partial class HtmlRenderer
             return false;
         }
 
-        return IsChained(capture, parent);
+        // (the block around it may have lost its entry since the layout, see PaintOrder.ForgetRanges)
+        return ReferenceEquals(capture.InFlowRoot, node.Ref) || IsChained(capture, parent);
     }
 
     // a box whose blocks have in-flow entries: the root element, a block with one, or a link
@@ -1088,8 +1094,9 @@ public sealed partial class HtmlRenderer
         /// <param name="element">The element whose style may have changed.</param>
         /// <param name="reachesDescendants">If the styles of its descendants may have changed, too (else only by inheriting changed values).</param>
         /// <param name="pseudoElementsOnly">If only the element and its pseudo-elements are looked at (e.g. for animated pseudo-elements).</param>
+        /// <param name="keepsStyles">If only time has passed, i.e. the computed styles are the ones there are (see TryAnimate).</param>
         /// <returns>True if nothing but that changed, false if the subtree is to be laid out again.</returns>
-        private bool TryRepaint(IWindow window, IElement element, bool reachesDescendants, bool pseudoElementsOnly = false)
+        private bool TryRepaint(IWindow window, IElement element, bool reachesDescendants, bool pseudoElementsOnly = false, bool keepsStyles = false)
         {
             if (!_isFrameLayout || !_context.RecordsPaintAnchors || element.ParentElement is not { } parent ||
                 !_pass.Nodes.TryGetValue(parent, out var parentNode) || !_context.StyleMapCache.ContainsKey(element))
@@ -1100,7 +1107,7 @@ public sealed partial class HtmlRenderer
             // the nodes as rendered before, whose pseudo-elements were created with them
             var previousNodes = new Dictionary<IElement, ElementRenderNode>(ReferenceEqualityComparer.Instance);
 
-            foreach (var descendant in element.DescendantsAndSelf<IElement>())
+            foreach (var descendant in keepsStyles ? [element] : element.DescendantsAndSelf<IElement>())
             {
                 if (_pass.Nodes.TryGetValue(descendant, out var previousNode))
                 {
@@ -1108,8 +1115,13 @@ public sealed partial class HtmlRenderer
                 }
             }
 
+            if (keepsStyles && !previousNodes.ContainsKey(element))
+            {
+                return false;
+            }
+
             // the children are only styled if they may have changed, the rules are the ones of the layout
-            var node = _context.GetStyleCollection(element) is { } styleCollection ? window.RenderPartial(element, parentNode, styleCollection) : window.Render(element, parentNode, _renderDevice);
+            var node = keepsStyles ? previousNodes[element] : _context.GetStyleCollection(element) is { } styleCollection ? window.RenderPartial(element, parentNode, styleCollection) : window.Render(element, parentNode, _renderDevice);
             var styles = new List<(IElement Element, Dictionary<string, string> StyleMap)>();
             var repaints = new List<(object Key, Dictionary<string, string> StyleMap)>();
             var recolors = new List<IElement>();
@@ -1168,7 +1180,8 @@ public sealed partial class HtmlRenderer
 
             bool Compare(IRenderNode current, bool visitsChildren)
             {
-                if (current is ElementRenderNode elementNode)
+                // (an element whose pseudo-elements are the animated ones stays as it is)
+                if (current is ElementRenderNode elementNode && !(keepsStyles && pseudoElementsOnly && ReferenceEquals(current, node)))
                 {
                     var target = elementNode.Ref;
 
@@ -1177,9 +1190,10 @@ public sealed partial class HtmlRenderer
                     _pass.ComputedStyles[target] = elementNode.ComputedStyle;
                     _pass.Nodes[target] = elementNode;
 
-                    var after = CreateStyleMap(elementNode.ComputedStyle, target, _context);
+                    var after = keepsStyles ? CreateStyleMapNow(elementNode) : CreateStyleMap(elementNode.ComputedStyle, target, _context);
                     var isHidden = string.Equals(after.GetValueOrDefault("display")?.Trim(), "none", StringComparison.OrdinalIgnoreCase);
-                    var previous = target is IPseudoElement pseudo && elementNode.Parent is { } host && previousNodes.TryGetValue(host.Ref, out var previousHost)
+                    var previous = keepsStyles ? LaidOut(target)
+                        : target is IPseudoElement pseudo && elementNode.Parent is { } host && previousNodes.TryGetValue(host.Ref, out var previousHost)
                         ? previousHost.Children.OfType<ElementRenderNode>().FirstOrDefault(child => child.Ref is IPseudoElement other && other.PseudoName == pseudo.PseudoName)?.Ref
                         : target;
 
@@ -1220,6 +1234,11 @@ public sealed partial class HtmlRenderer
 
                         // what the children inherit changed (custom properties are none of the style map's)
                         visitsChildren |= s_inheritedProperties.Contains(name);
+
+                        if (keepsStyles && visitsChildren)
+                        {
+                            return false;
+                        }
 
                         if (ReferenceEquals(target, element) && s_insets.Contains(name) && CanMove(element, before, elementNode.ComputedStyle) &&
                             TryGetInsetMove(name, before, after, ref moveX, ref moveY))
@@ -1273,13 +1292,19 @@ public sealed partial class HtmlRenderer
                         return true;
                     }
 
-                    if (isDecorated)
+                    // (a hidden box has no decorations, and stays hidden here)
+                    if (isDecorated && !IsInvisible(after))
                     {
                         repaints.Add((GetPaintKey(elementNode), after));
                     }
 
                     if (hasEffect)
                     {
+                        if (!KeepsEffectScopes(previous!, after))
+                        {
+                            return false;
+                        }
+
                         effects.Add((GetPaintKey(elementNode), previous!, before, after, isTransformed));
                     }
 
@@ -1442,9 +1467,28 @@ public sealed partial class HtmlRenderer
             }
 
             return true;
+        }
 
-            static bool IsInvisible(Dictionary<string, string> styleMap) =>
-                styleMap.GetValueOrDefault("visibility")?.Trim().ToLowerInvariant() is "hidden" or "collapse";
+        private static bool IsInvisible(Dictionary<string, string> styleMap) =>
+            styleMap.GetValueOrDefault("visibility")?.Trim().ToLowerInvariant() is "hidden" or "collapse";
+
+        /// <summary>
+        /// Gets if the box is painted under the scopes it opened in its new style, too. One it gets
+        /// now (e.g. its first transform, or a filter) also changes how it is painted with the boxes
+        /// around it, and what it is the containing block of, so the box is laid out again for it;
+        /// it keeps the one it had at the identity, e.g. while it animates.
+        /// </summary>
+        private bool KeepsEffectScopes(IElement laidOut, Dictionary<string, string> after)
+        {
+            if (!_metrics.TryGetValue(laidOut, out var box))
+            {
+                return true;
+            }
+
+            var scopes = _pass.EffectScopes.GetValueOrDefault(laidOut);
+            var fontSize = TryParsePixelValue(after.GetValueOrDefault("font-size"), out var size) ? size : 16f;
+            return (scopes.Transform || ParseCssTransform(after, box.BorderBoxX, box.BorderBoxY, box.BorderBoxWidth, box.BorderBoxHeight, fontSize).IsIdentity) &&
+                (scopes.Opacity || ParseCssOpacity(after) >= 1f) && scopes.Filter == ParseCssFilter(after).Count > 0;
         }
 
         private bool TryApplyEffect(DisplayList displayList, int anchorIndex, PaintAnchorCommand anchor, Dictionary<string, string> before, Dictionary<string, string> after)
@@ -1560,37 +1604,70 @@ public sealed partial class HtmlRenderer
                 ? FindLaidOutPseudoElement((host, pseudo.PseudoName)) ?? element
                 : element;
 
+        // The style maps of animated elements without what animates them, and the styles they are of.
+        // A style computed anew (after any change) is another one.
+        private readonly Dictionary<IElement, (ICssStyleDeclaration Style, StyleMap Map)> _naturalStyleMaps = new(ReferenceEqualityComparer.Instance);
+
+        // the style map of the node under its transitions and animations now
+        private StyleMap CreateStyleMapNow(ElementRenderNode node)
+        {
+            if (!_naturalStyleMaps.TryGetValue(node.Ref, out var natural) || !ReferenceEquals(natural.Style, node.ComputedStyle))
+            {
+                _naturalStyleMaps[node.Ref] = natural = (node.ComputedStyle, CreateComputedStyleMap(node.ComputedStyle, node.Ref, _context));
+            }
+
+            var map = new StyleMap(natural.Map);
+            ApplyActiveTransitionAndAnimationOverrides(map, node.ComputedStyle, node.Ref);
+            return map;
+        }
+
         /// <summary>
         /// Brings the boxes of animated elements to the time now (see the CSS animation and
-        /// transition trackers), when that only changes their transform or opacity: they are
-        /// painted under the new ones, without a layout (see TryApplyEffects).
+        /// transition trackers): those of which only the transform or the opacity changes are painted
+        /// under the new ones, without a layout (see TryApplyEffects), and the others (e.g. of an
+        /// animated width) are laid out again, if they stay the same from outside.
         /// </summary>
         /// <param name="window">The window of the document.</param>
         /// <param name="elements">The animated elements, and if one of their pseudo-elements is the one animated.</param>
-        /// <returns>True if nothing else changed, false if the document is to be laid out again.</returns>
-        public bool TryAnimate(IWindow window, IEnumerable<(IElement Element, bool IsPseudo)> elements)
+        /// <param name="keepsStyles">If nothing animated is part of the cascade (a custom property), so that the computed styles are the ones of the last frame.</param>
+        /// <returns>True if that is all that changed, false if the document is to be laid out again.</returns>
+        public bool TryAnimate(IWindow window, IReadOnlyCollection<(IElement Element, bool IsPseudo)> elements, bool keepsStyles)
         {
             // the style maps are created as for a layout of the pass (e.g. with the rules of its
             // style elements read once, not for every animated element in every frame)
             var previousPass = s_layoutPass.Value;
             s_layoutPass.Value = _pass;
+            var laidOut = new List<IElement>();
+
+            // those of animations that ended (or of elements removed) are not kept
+            if (_naturalStyleMaps.Count > 4 * elements.Count)
+            {
+                _naturalStyleMaps.Clear();
+            }
 
             try
             {
                 foreach (var (element, isPseudo) in elements)
                 {
-                    if (!_metrics.ContainsKey(element) && !isPseudo || !TryRepaint(window, element, reachesDescendants: false, pseudoElementsOnly: isPseudo))
+                    if (!_metrics.ContainsKey(element) && !isPseudo)
                     {
                         return false;
                     }
-                }
 
-                return true;
+                    // (what is inherited has to be computed)
+                    if (!(keepsStyles && TryRepaint(window, element, reachesDescendants: false, isPseudo, keepsStyles)) &&
+                        !TryRepaint(window, element, reachesDescendants: false, isPseudo))
+                    {
+                        laidOut.Add(element);
+                    }
+                }
             }
             finally
             {
                 s_layoutPass.Value = previousPass;
             }
+
+            return laidOut.Count == 0 || TryUpdate([], replaced: laidOut);
         }
 
         /// <summary>
@@ -1750,6 +1827,8 @@ public sealed partial class HtmlRenderer
             {
                 switch (commands[i])
                 {
+                    case PaintAnchorCommand { IsHidden: true }:
+                        break;
                     case PaintAnchorCommand anchor when _repaints.TryGetValue(anchor.Key, out var styleMap):
                     {
                         var end = i + 1;
@@ -2336,8 +2415,9 @@ public sealed partial class HtmlRenderer
         /// The elements whose styles changed since without a change of the DOM, e.g. by hovering
         /// (see <see cref="GetStateEffect"/>): their subtrees are styled and laid out again, too.
         /// </param>
+        /// <param name="replaced">The replaced elements showing something else since, e.g. an image that has loaded.</param>
         /// <returns>True if the metrics are up to date, false if a full layout is needed.</returns>
-        public bool TryUpdate(IReadOnlyList<IMutationRecord> records, IReadOnlyDictionary<IElement, bool>? restyled = null)
+        public bool TryUpdate(IReadOnlyList<IMutationRecord> records, IReadOnlyDictionary<IElement, bool>? restyled = null, IReadOnlyCollection<IElement>? replaced = null)
         {
             // how many enclosing roots a change may be laid out with, before a full layout is cheaper
             const int MaxEscalations = 3;
@@ -2472,6 +2552,15 @@ public sealed partial class HtmlRenderer
 
             bool TryRestyle()
             {
+                // shows something else in the same style (what left the document since is gone with its subtree)
+                foreach (var element in replaced ?? [])
+                {
+                    if (element.Owner == _document && _document.Contains(element) && !AddRoot(element))
+                    {
+                        return false;
+                    }
+                }
+
                 foreach (var element in restyledByAttribute)
                 {
                     // laid out with its root anyway, or gone with its subtree (e.g. a coin of a game
@@ -3466,14 +3555,14 @@ public sealed partial class HtmlRenderer
             var result = entry.Result;
             ElementLayoutMetrics laidOutBefore = default;
 
-            if (entry.Item is not null && (!_metrics.TryGetValue(root, out laidOutBefore) || GetSiblingSelectors().HasFirstFormatted || !TryGetStickyShift(root, out _, out _) || ReachesOutOfItsSubtree(entry.Node)))
+            if (entry.Item is not null && (!_metrics.TryGetValue(root, out laidOutBefore) || !TryGetStickyShift(root, out _, out _) || ReachesOutOfItsSubtree(entry.Node)))
             {
                 escalates = true;
                 return false;
             }
 
             if (entry.IsInFlow && (result is not { LeftNoFloats: true } || !_metrics.TryGetValue(root, out laidOutBefore) ||
-                GetSiblingSelectors().HasFirstFormatted || !TryGetStickyShift(root, out _, out _) || ReachesOutOfItsSubtree(entry.Node)))
+                !TryGetStickyShift(root, out _, out _) || ReachesOutOfItsSubtree(entry.Node)))
             {
                 escalates = true;
                 return false;
@@ -3586,6 +3675,10 @@ public sealed partial class HtmlRenderer
                 if (entry.Item is not null)
                 {
                     capture.NextItem = entry with { Node = node };
+                }
+                else if (entry.IsInFlow)
+                {
+                    capture.InFlowRoot = root;
                 }
 
                 LayoutNode(
@@ -3806,13 +3899,15 @@ public sealed partial class HtmlRenderer
             }
         }
 
-        // What a subtree lays out beyond itself: sticky boxes (stuck by an ancestor), content with
-        // a negative z-index (painted below the in-flow content of its stacking context), counters
-        // (counted through the whole document), and absolutely positioned boxes placed against an
-        // ancestor outside of it (which may wait for the height of that one).
-        private bool ReachesOutOfItsSubtree(IRenderNode node) => ReachesOutOfItsSubtree(node, hasContainingBlock: false);
+        // What a subtree lays out beyond itself: a sticky root (stuck by its parent, as the ones in
+        // it are by theirs), content with a negative z-index (painted below the in-flow content of
+        // its stacking context), counters (counted through the whole document), and absolutely
+        // positioned boxes placed against an ancestor outside of it (which may wait for the height
+        // of that one).
+        private bool ReachesOutOfItsSubtree(ElementRenderNode root) =>
+            IsStickyPositioned(GetOrCreateStyleMap(_context, root.Ref, root.ComputedStyle)) || ReachesOutOfItsSubtree(root, hasContainingBlock: false, hasStackingContext: false);
 
-        private bool ReachesOutOfItsSubtree(IRenderNode node, bool hasContainingBlock)
+        private bool ReachesOutOfItsSubtree(IRenderNode node, bool hasContainingBlock, bool hasStackingContext)
         {
             if (node is ElementRenderNode element)
             {
@@ -3825,12 +3920,15 @@ public sealed partial class HtmlRenderer
 
                 hasContainingBlock |= ActsAsContainingBlock(styleMap, 0f);
 
-                if (IsStickyPositioned(styleMap) || (HasExplicitZIndex(styleMap) && ParseZIndex(styleMap) < 0) ||
+                // a box behind the content of a stacking context in it is painted there (see PaintElementBox)
+                if ((!hasStackingContext && HasExplicitZIndex(styleMap) && ParseZIndex(styleMap) < 0) ||
                     IsCounting("counter-increment") || IsCounting("counter-reset") || IsCounting("counter-set") ||
                     (element.Ref is IPseudoElement && element.ComputedStyle.GetPropertyValue("content")?.Contains("counter", StringComparison.OrdinalIgnoreCase) == true))
                 {
                     return true;
                 }
+
+                hasStackingContext |= HasExplicitZIndex(styleMap) || string.Equals(styleMap.GetValueOrDefault("isolation")?.Trim(), "isolate", StringComparison.OrdinalIgnoreCase);
 
                 bool IsCounting(string property) => styleMap.TryGetValue(property, out var value) && !string.IsNullOrWhiteSpace(value) &&
                     !string.Equals(value.Trim(), "none", StringComparison.OrdinalIgnoreCase);
@@ -3838,7 +3936,7 @@ public sealed partial class HtmlRenderer
 
             foreach (var child in node.Children)
             {
-                if (ReachesOutOfItsSubtree(child, hasContainingBlock))
+                if (ReachesOutOfItsSubtree(child, hasContainingBlock, hasStackingContext))
                 {
                     return true;
                 }
@@ -3879,6 +3977,12 @@ public sealed partial class HtmlRenderer
                 _pass.ComputedStyles.Remove(element);
                 _pass.PercentageHeights.Remove(element);
                 _pass.PlaceholderStyles.Remove(element);
+                _pass.EffectScopes.Remove(element);
+
+                // painted in its style now with its root, not again
+                object key = element is IPseudoElement pseudo && CssAnimationTracker.GetHost(pseudo) is { } host ? (host, pseudo.PseudoName) : element;
+                _effects.Remove(key);
+                _repaints.Remove(key);
 
                 // where the root starts and paints is known from outside the subtree
                 if (element != root.Ref)
@@ -4248,9 +4352,6 @@ public sealed partial class HtmlRenderer
         /// <summary>Gets the compound selectors with <c>:has()</c> (without pseudo-elements), whose matches a change may flip.</summary>
         public List<string> RelationalCompounds { get; } = [];
 
-        /// <summary>Gets if a selector with <c>::first-line</c> or <c>::first-letter</c> exists, which styles the first line of a descendant.</summary>
-        public bool HasFirstFormatted { get; private set; }
-
         /// <summary>Gets if such a selector has a pseudo-class depending on an attribute (e.g. <c>:checked</c>).</summary>
         public bool RefersToAttributeState { get; private set; }
 
@@ -4349,10 +4450,9 @@ public sealed partial class HtmlRenderer
         // part of what a layout allocated. A rule given another selector text gets another selector.
         private static readonly ConditionalWeakTable<ISelector, SelectorKind> s_selectorKinds = new();
 
-        /// <param name="FirstFormatted">If it has <c>::first-line</c> or <c>::first-letter</c>.</param>
         /// <param name="Text">The selector, if it has <c>:has()</c> or sibling combinators, else null.</param>
         /// <param name="States">The compounds with a pseudo-class of an element's state (e.g. <c>:hover</c>), if any.</param>
-        private sealed record SelectorKind(bool FirstFormatted, string? Text, List<StateCompound>? States = null);
+        private sealed record SelectorKind(string? Text, List<StateCompound>? States = null);
 
         // the compounds of each pseudo-class of state, by a key an element needs to match them
         private readonly Dictionary<string, StateCompoundIndex> _states = new(StringComparer.Ordinal);
@@ -4437,8 +4537,6 @@ public sealed partial class HtmlRenderer
                 ? s_selectorKinds.GetValue(selector, _ => Classify(rule.SelectorText, rule))
                 : Classify(rule.SelectorText, rule);
 
-            HasFirstFormatted |= kind.FirstFormatted;
-
             if (kind.Text is { } text)
             {
                 Add(text);
@@ -4462,14 +4560,12 @@ public sealed partial class HtmlRenderer
         {
             if (string.IsNullOrEmpty(selector))
             {
-                return new SelectorKind(false, null);
+                return new SelectorKind(null);
             }
-
-            var isFirstFormatted = selector.Contains(":first-line", StringComparison.OrdinalIgnoreCase) || selector.Contains(":first-letter", StringComparison.OrdinalIgnoreCase);
 
             // a '+' in an argument (e.g. :nth-child(2n+1)) is taken for a combinator, which only costs a full layout
             var isRelevant = selector.Contains(":has(", StringComparison.OrdinalIgnoreCase) || selector.Contains('+') || selector.Contains('~');
-            return new SelectorKind(isFirstFormatted, isRelevant ? selector : null, StateCompound.Find(selector, rule));
+            return new SelectorKind(isRelevant ? selector : null, StateCompound.Find(selector, rule));
         }
 
         private void Add(string selector)

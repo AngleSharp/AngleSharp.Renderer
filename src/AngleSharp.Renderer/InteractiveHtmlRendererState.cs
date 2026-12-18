@@ -39,6 +39,9 @@ internal sealed partial class InteractiveHtmlRendererState : IDomHarness, AngleS
     // the elements whose styles changed with their state (e.g. hovered) since the metrics were taken
     // (with if the styles of their descendants may have changed, too)
     private readonly Dictionary<IElement, bool> _pendingRestyles = new(ReferenceEqualityComparer.Instance);
+    // the replaced elements showing something else since the layout started (see OnReplaced); an
+    // image loads on any thread, also while a layout is going on that has not seen it
+    private readonly HashSet<IElement> _pendingReplacements = new(ReferenceEqualityComparer.Instance);
     private const int MaxPendingMutations = 256;
     private (int Width, int Height) _metricsViewport;
 
@@ -494,7 +497,7 @@ internal sealed partial class InteractiveHtmlRendererState : IDomHarness, AngleS
     }
 
     /// <summary>
-    /// Has the page laid out again once an image it shows has loaded (or failed to).
+    /// Has an image of the page laid out again once it has loaded (or failed to).
     /// </summary>
     internal void WatchImageLoad(IElement element)
     {
@@ -503,9 +506,45 @@ internal sealed partial class InteractiveHtmlRendererState : IDomHarness, AngleS
             return;
         }
 
-        element.AddEventListener("load", (_, _) => OnPaintInvalidated());
-        element.AddEventListener("error", (_, _) => OnPaintInvalidated());
+        element.AddEventListener("load", (_, _) => OnReplaced(element));
+        element.AddEventListener("error", (_, _) => OnReplaced(element));
     }
+
+    // Its style is the same, so only the box showing it is laid out again, and what is around it if
+    // that comes out of another size: a page scrolled through loads its lazy images one by one.
+    private void OnReplaced(IElement element)
+    {
+        lock (_pendingReplacements)
+        {
+            _pendingReplacements.Add(element);
+        }
+
+        OnPaintInvalidated(keepsMetrics: true);
+    }
+
+    private bool HasPendingReplacements
+    {
+        get
+        {
+            lock (_pendingReplacements)
+            {
+                return _pendingReplacements.Count > 0;
+            }
+        }
+    }
+
+    // Taken before a layout, so one that comes in meanwhile is left for the next.
+    private IElement[] TakeReplacements()
+    {
+        lock (_pendingReplacements)
+        {
+            IElement[] elements = [.. _pendingReplacements];
+            _pendingReplacements.Clear();
+            return elements;
+        }
+    }
+
+    private bool HasPendingChanges => _pendingMutations.Count > 0 || _pendingRestyles.Count > 0 || HasPendingReplacements;
 
     /// <summary>
     /// Sets the size of the viewport of the document of an iframe.
@@ -595,6 +634,7 @@ internal sealed partial class InteractiveHtmlRendererState : IDomHarness, AngleS
 
         var scrollTop = targetDocument.DocumentElement is { } root ? GetScrollTop(root, double.MaxValue) : 0d;
         _metrics = null;
+        _ = TakeReplacements();
         _isPreparingFrame = true;
         _hasChangedSinceFrame = false;
         _hasTimeAdvanced = false;
@@ -691,7 +731,7 @@ internal sealed partial class InteractiveHtmlRendererState : IDomHarness, AngleS
         KeepMutations(_metricsObserver!.Flush());
         var metrics = _metrics;
 
-        if ((_pendingMutations.Count > 0 || _pendingRestyles.Count > 0) && metrics is not null && (_metricsViewport != viewport || !TryUpdateLayout(metrics)))
+        if (HasPendingChanges && metrics is not null && (_metricsViewport != viewport || !TryUpdateLayout(metrics)))
         {
             metrics = null;
         }
@@ -715,6 +755,8 @@ internal sealed partial class InteractiveHtmlRendererState : IDomHarness, AngleS
 
         if (metrics is null || _metricsViewport != viewport)
         {
+            _ = TakeReplacements();
+
             // a document shown in frames is laid out as the next frame, which that frame then is
             // (a capture would leave it to be laid out once more, and could not be patched)
             metrics = TryLayOutNextFrame(document, viewport) ?? _renderer.CaptureLayout(document, RenderDevice);
@@ -732,7 +774,7 @@ internal sealed partial class InteractiveHtmlRendererState : IDomHarness, AngleS
     // Takes the pending changes into the layout, if that is possible without a full one.
     private bool TryUpdateLayout(HtmlRenderer.LayoutSnapshot layout)
     {
-        if (!layout.TryUpdate(_pendingMutations, _pendingRestyles))
+        if (!layout.TryUpdate(_pendingMutations, _pendingRestyles, TakeReplacements()))
         {
             return false;
         }
@@ -771,6 +813,8 @@ internal sealed partial class InteractiveHtmlRendererState : IDomHarness, AngleS
                     return null;
                 }
 
+                // (its style maps were created ahead for what is not rendered, too)
+                CancelUnrenderedAnimations(snapshot);
                 frame.IsAnimating = _animationTracker.IsAnimating || _transitionTracker.HasRunningTransitions || HasRunningScriptAnimations;
                 _lastFrame = frame;
                 _lastFrameLayout = snapshot;
@@ -841,7 +885,7 @@ internal sealed partial class InteractiveHtmlRendererState : IDomHarness, AngleS
             return null;
         }
 
-        if ((_pendingMutations.Count > 0 || _pendingRestyles.Count > 0) && !TryUpdateLayout(metrics))
+        if (HasPendingChanges && !TryUpdateLayout(metrics))
         {
             _metrics = null;
             _pendingMutations.Clear();
@@ -882,7 +926,7 @@ internal sealed partial class InteractiveHtmlRendererState : IDomHarness, AngleS
         {
             using (_animationTracker.BeginFrame(document))
             {
-                if (!metrics.TryAnimate(window, elements))
+                if (!metrics.TryAnimate(window, elements, keepsStyles: !_animationTracker.AnimatesCustomProperties && !_transitionTracker.AnimatesCustomProperties))
                 {
                     return false;
                 }
