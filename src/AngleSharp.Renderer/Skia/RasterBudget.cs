@@ -1,16 +1,22 @@
 namespace AngleSharp.Renderer.Skia;
 
 /// <summary>
-/// Limits the memory of the rasters of all SVGs in the process, dropping the least recently used
-/// ones. It only keeps the books: the rasters belong to their images and die with them, so a closed
-/// document's SVGs are never kept alive by being in here.
+/// Limits the memory of all rasters in the process kept to be drawn again (of SVGs and of filter
+/// layers), dropping the least recently used ones. It only keeps the books: the rasters belong to
+/// their images and layers and die with them, so a closed document's are never kept alive by being
+/// in here.
 /// </summary>
-internal static class SvgRasterBudget
+internal static class RasterBudget
 {
-    // Room for 8 rasters of the largest cached size (SvgVectorImage.MaxCachedRasterPixels), so a
-    // raster being added is never the one to go. When a page needs more than this at once, its
-    // images are simply rendered again, which is as slow as not caching them.
+    /// <summary>The size up to which a raster is worth keeping.</summary>
+    public const long MaxRasterPixels = 2048L * 2048L;
+
+    // Room for 8 rasters of the largest size, so a raster being added is never the one to go. When
+    // a page needs more than this at once, its images are simply rendered again, which is as slow
+    // as not caching them.
     public const long LimitBytes = 128L * 1024L * 1024L;
+
+    private const long BytesPerPixel = 4L;
 
     private static readonly LinkedList<Ticket> s_tickets = [];
 
@@ -23,8 +29,9 @@ internal static class SvgRasterBudget
     /// Accounts for a new raster.
     /// </summary>
     /// <returns>
-    /// The tickets of the rasters that have to go. The caller has to tell their owners without
-    /// holding a lock of an image: two images evicting each other's rasters would deadlock.
+    /// The tickets of the rasters that have to go. The caller has to have them dropped (see
+    /// <see cref="Drop"/>) without holding a lock of an owner: two owners evicting each other's
+    /// rasters would deadlock.
     /// </returns>
     public static List<Ticket> Add(Ticket ticket)
     {
@@ -49,6 +56,20 @@ internal static class SvgRasterBudget
         }
 
         return evicted;
+    }
+
+    /// <summary>
+    /// Has the owners drop the rasters that have to go.
+    /// </summary>
+    public static void Drop(List<Ticket> evicted)
+    {
+        foreach (var ticket in evicted)
+        {
+            if (ticket.Owner.TryGetTarget(out var owner))
+            {
+                owner.DropRaster(ticket);
+            }
+        }
     }
 
     /// <summary>
@@ -81,7 +102,7 @@ internal static class SvgRasterBudget
     }
 
     /// <summary>
-    /// The rasters of collected images are gone already, and must not push out those still in use.
+    /// The rasters of collected owners are gone already, and must not push out those still in use.
     /// </summary>
     private static void ForgetCollectedOwners()
     {
@@ -105,18 +126,27 @@ internal static class SvgRasterBudget
     }
 
     /// <summary>
+    /// What keeps rasters.
+    /// </summary>
+    internal interface IOwner
+    {
+        /// <summary>Drops the raster of the ticket, if it still has it.</summary>
+        void DropRaster(Ticket ticket);
+    }
+
+    /// <summary>
     /// The entry of one raster in the books.
     /// </summary>
     internal sealed class Ticket
     {
-        public Ticket(SvgVectorImage owner, long bytes)
+        public Ticket(IOwner owner, int width, int height)
         {
-            Owner = new WeakReference<SvgVectorImage>(owner);
-            Bytes = bytes;
+            Owner = new WeakReference<IOwner>(owner);
+            Bytes = width * (long)height * BytesPerPixel;
             Node = new LinkedListNode<Ticket>(this);
         }
 
-        public WeakReference<SvgVectorImage> Owner { get; }
+        public WeakReference<IOwner> Owner { get; }
 
         public long Bytes { get; }
 

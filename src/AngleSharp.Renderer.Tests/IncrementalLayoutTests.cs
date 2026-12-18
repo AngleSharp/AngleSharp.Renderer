@@ -815,6 +815,226 @@ public sealed class IncrementalLayoutTests
         AssertSameAsFullLayout(document, harness, "first", "second");
     }
 
+    [Theory]
+    // WordPress has the first one on every page, whether there is a drop cap or not
+    [InlineData(".has-drop-cap:not(:focus):first-letter { float: left; font-size: 60px; }", "wide")]
+    [InlineData("#flow::first-letter { font-size: 30px; }", "wide")]
+    [InlineData("#flow::first-line { color: rgb(200, 0, 0); }", "wide")]
+    [InlineData("#inner::first-line { color: rgb(200, 0, 0); }", "wide")]
+    // a line styled by what changes
+    [InlineData(".wide::first-line, .wide #inner::first-line { color: rgb(200, 0, 0); }", "wide")]
+    [InlineData(".item::first-line { color: rgb(200, 0, 0); }", "wide item")]
+    public async Task RulesOfFirstLinesDoNotKeepABlockFromBeingLaidOutOnItsOwn(string rule, string className)
+    {
+        var (document, harness) = await ParseAsync($$"""
+            <!doctype html>
+            <html>
+              <head><style>html, body { margin: 0; font: 16px sans-serif; } p { margin: 0; } .flex { display: flex; } .wide { letter-spacing: 1px; } {{rule}}</style></head>
+              <body>
+                <div id="flow" style="height: 60px">Some text of the block<p id="inner">A paragraph that is long enough to take up more than one line of the viewport, which it does with this</p></div>
+                <div class="flex"><div id="item" style="width: 200px; height: 60px">Some text of the item that takes two lines</div><p>Beside</p></div>
+                <p id="after">After</p>
+              </body>
+            </html>
+            """);
+        harness.PrepareFrame();
+
+        foreach (var id in new[] { "flow", "item" })
+        {
+            document.GetElementById(id)!.ClassName = className;
+
+            var patched = harness.UpdateFrame();
+            Assert.True(patched is not null, id);
+            var actual = patched!.Rasterize().Data;
+            Assert.Equal(harness.PrepareFrame().Rasterize().Data, actual);
+        }
+    }
+
+    [Theory]
+    // a card with a glow behind its content (smapiot.com), as an item and as a block
+    [InlineData("display: flex", "position: relative; z-index: 1", true)]
+    [InlineData("", "position: relative; z-index: 1", true)]
+    [InlineData("", "position: relative; isolation: isolate", true)]
+    [InlineData("", "position: relative; z-index: 0; overflow: hidden", true)]
+    // the glow paints behind the boxes around the card
+    [InlineData("", "position: relative", false)]
+    [InlineData("display: flex", "position: relative", false)]
+    public async Task ABoxBehindTheContentOfItsStackingContextStaysInIt(string parent, string card, bool isPatched)
+    {
+        var (document, harness) = await ParseAsync($$"""
+            <!doctype html>
+            <html>
+              <head><style>
+                html, body { margin: 0; font: 16px sans-serif; } p { margin: 0; }
+                #card::after { content: ''; position: absolute; inset: -2px; z-index: -1; background: rgb(0, 200, 0); }
+                #card { padding: 4px; width: 300px; } #text { background: rgba(200, 0, 0, 0.5); }
+                .wide { letter-spacing: 1px; } .wider { letter-spacing: 2px; }
+              </style></head>
+              <body><div id="around" style="background: rgb(220, 220, 220); {{parent}}"><div id="card" style="{{card}}"><p id="text">A text</p></div></div><p id="after">After</p></body>
+            </html>
+            """);
+        harness.PrepareFrame();
+
+        foreach (var className in new[] { "wide", "wider" })
+        {
+            document.GetElementById("card")!.ClassName = className;
+
+            var patched = harness.UpdateFrame();
+            Assert.True(patched is not null || !isPatched);
+            var actual = (patched ?? harness.PrepareFrame()).Rasterize().Data;
+            Assert.Equal(harness.PrepareFrame().Rasterize().Data, actual);
+        }
+    }
+
+    [Fact]
+    public async Task ABoxAtItsStaticPositionStaysBelowTheMarginBeforeIt()
+    {
+        var (document, harness) = await ParseAsync("""
+            <!doctype html>
+            <html><body style="margin: 0"><p style="margin: 0 0 20px">Before</p><div id="box" style="position: absolute; width: 50px; height: 50px; background: red">Box</div></body></html>
+            """);
+        harness.PrepareFrame();
+        var before = document.GetElementById("box")!.GetBoundingClientRect().Y;
+
+        document.GetElementById("box")!.SetAttribute("style", "position: absolute; width: 80px; height: 50px; background: red");
+
+        Assert.NotNull(harness.UpdateFrame());
+        Assert.Equal(before, document.GetElementById("box")!.GetBoundingClientRect().Y);
+        AssertSameAsFullLayout(document, harness, "box");
+    }
+
+    [Fact]
+    public async Task APositionedBlockIsLaidOutOnItsOwnAsOftenAsItChanges()
+    {
+        // (which paints with the boxes around the one it is in, see PaintOrder)
+        var (document, harness) = await ParseAsync("""
+            <!doctype html>
+            <html><head><style>html, body { margin: 0; font: 16px sans-serif; } p { margin: 0; } div { position: relative; }</style></head>
+              <body><div><section><div><section><div id="box" style="height: 40px"><p id="text">Text</p></div></section></div></section></div><p>After</p></body></html>
+            """);
+        harness.PrepareFrame();
+
+        foreach (var spacing in new[] { "1px", "2px", "3px", "4px" })
+        {
+            document.GetElementById("box")!.SetAttribute("style", $"height: 40px; letter-spacing: {spacing}");
+            Assert.NotNull(harness.UpdateFrame());
+        }
+
+        var actual = harness.UpdateFrame()!.Rasterize().Data;
+        Assert.Equal(harness.PrepareFrame().Rasterize().Data, actual);
+    }
+
+    [Theory]
+    [InlineData("position: relative")]
+    [InlineData("position: relative; display: flex")]
+    [InlineData("position: relative; z-index: 2")]
+    [InlineData("position: absolute; left: 30px; top: 10px")]
+    [InlineData("")]
+    public async Task AHiddenBoxShownPaintsAmongTheOthers(string style)
+    {
+        // (Elementor hides its boxes until they are scrolled to)
+        var (document, harness) = await ParseAsync($$"""
+            <!doctype html>
+            <html><head><style>html, body { margin: 0; font: 16px sans-serif; } p { margin: 0; } .hidden { visibility: hidden; } .box { width: 100px; height: 40px; } </style></head>
+              <body><div><div>
+                <div class="box" style="position: relative; background: rgb(200, 0, 0)">Below</div>
+                <div class="box hidden" id="box" style="background: rgb(0, 200, 0); {{style}}"><p>Shown</p></div>
+                <div class="box" style="position: relative; top: -60px; left: 50px; background: rgb(0, 0, 200)">Above</div>
+              </div></div></body></html>
+            """);
+        harness.PrepareFrame();
+
+        foreach (var className in new[] { "box", "box hidden", "box" })
+        {
+            document.GetElementById("box")!.ClassName = className;
+
+            var patched = harness.UpdateFrame();
+            Assert.NotNull(patched);
+            var actual = patched!.Rasterize().Data;
+
+            if (className == "box")
+            {
+                Assert.Equal(harness.PrepareFrame().Rasterize().Data, actual);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("", "position: sticky; top: 0")]
+    [InlineData("", "position: sticky; top: 0; filter: blur(1px); transform: translate3d(0px, 0px, 0px) rotate(0deg)")]
+    [InlineData("", "position: sticky; top: 0; padding-top: 10px")]
+    [InlineData("display: grid; grid-template-columns: 1fr; grid-template-rows: repeat(2, 70px)", "width: 100%")]
+    [InlineData("display: grid; grid-template-columns: 1fr; grid-template-rows: repeat(2, 70px); justify-items: center", "width: 100%")]
+    [InlineData("display: grid; grid-template-columns: 1fr; grid-template-rows: repeat(2, 70px)", "position: sticky; top: 0; width: 100%")]
+    [InlineData("display: grid; grid-template-columns: 1fr; grid-template-rows: repeat(2, 70px); justify-items: center", "position: sticky; top: 0; width: 100%; padding-top: 5px")]
+    [InlineData("display: flex; flex-direction: column", "position: sticky; top: 0")]
+    public async Task ChangingTheContentOfAStickyBoxOnlyLaysOutThat(string wrapper, string style)
+    {
+        // a stack of cards (smapiot.com), whose images load one by one
+        var (document, harness) = await ParseAsync($$"""
+            <!doctype html>
+            <html><head><style>html, body { margin: 0; font: 16px sans-serif; } p, figure { margin: 0; } .content { display: flex; overflow: hidden; height: 60px; } figure { overflow: hidden; flex-grow: 1; }</style></head>
+              <body><div style="height: 1200px"><div id="wrapper" style="{{wrapper}}">
+                <div style="{{style}}"><div class="content"><p>First</p><figure><i id="first" style="display: inline-block; width: 20px; height: 20px; background: red"></i></figure></div></div>
+                <div style="{{style}}"><div class="content"><p>Second</p><figure><i id="second" style="display: inline-block; width: 20px; height: 20px; background: red"></i></figure></div></div>
+              </div></div></body></html>
+            """);
+
+        foreach (var scrollTop in new[] { 0, 30 })
+        {
+            harness.SetScrollTop(document.DocumentElement!, scrollTop, double.MaxValue);
+            harness.PrepareFrame();
+
+            foreach (var id in new[] { "first", "second" })
+            {
+                document.GetElementById(id)!.SetAttribute("style", $"display: inline-block; width: {30 + scrollTop}px; height: 25px; background: blue");
+                Assert.NotNull(harness.UpdateFrame());
+            }
+
+            var patched = harness.UpdateFrame()!;
+            var actual = patched.Rasterize().Data;
+            var scrolled = patched.Reposition(scrollTop + 45).Rasterize().Data;
+            var rects = GetRects();
+            Assert.Equal(harness.PrepareFrame().Rasterize().Data, actual);
+            Assert.Equal(GetRects(), rects);
+
+            // the sticky boxes of the patched frame stick anew as those of the page do
+            harness.SetScrollTop(document.DocumentElement!, scrollTop + 45, double.MaxValue);
+            Assert.Equal(harness.PrepareFrame().Rasterize().Data, scrolled);
+        }
+
+        List<(double, double, double, double)> GetRects() => [.. document.All.Select(static element => element.GetBoundingClientRect()).Select(static rect =>
+            (Math.Round(rect.X, 3), Math.Round(rect.Y, 3), Math.Round(rect.Width, 3), Math.Round(rect.Height, 3)))];
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("display: grid; grid-template-columns: 1fr; justify-items: center")]
+    public async Task ABoxMadeStickyOnlyLaysOutTheBoxAroundIt(string wrapper)
+    {
+        var (document, harness) = await ParseAsync($$"""
+            <!doctype html>
+            <html><head><style>html, body { margin: 0; font: 16px sans-serif; } p { margin: 0; } .card { top: 10px; width: 100%; height: 50px; background: rgb(0, 120, 0); }</style></head>
+              <body><div style="height: 1200px"><div style="height: 400px; {{wrapper}}"><div class="card"><p>First</p></div><div class="card" style="background: rgb(120, 0, 0)"><p>Second</p></div></div></div></body></html>
+            """);
+        harness.SetScrollTop(document.DocumentElement!, 40, double.MaxValue);
+        harness.PrepareFrame();
+
+        foreach (var card in document.QuerySelectorAll(".card"))
+        {
+            card.SetAttribute("style", $"{card.GetAttribute("style")}; position: sticky");
+            Assert.NotNull(harness.UpdateFrame());
+        }
+
+        var patched = harness.UpdateFrame()!;
+        var actual = patched.Rasterize().Data;
+        var scrolled = patched.Reposition(90).Rasterize().Data;
+        Assert.Equal(harness.PrepareFrame().Rasterize().Data, actual);
+
+        harness.SetScrollTop(document.DocumentElement!, 90, double.MaxValue);
+        Assert.Equal(harness.PrepareFrame().Rasterize().Data, scrolled);
+    }
+
     private static void AssertPatchedLikeFullLayout(IDocument document, IDomHarness harness, AngleSharp.Renderer.Rendering.RenderedFrame? patched)
     {
         if (patched is null)

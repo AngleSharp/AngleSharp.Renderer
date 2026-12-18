@@ -15,6 +15,8 @@ using SkiaSharp;
 /// Inline SVG styled by the page's CSS, and the SVG filter primitives and filter region. Inline SVG
 /// is rasterized into an image, so every check samples that image at an SVG user-space point.
 /// </summary>
+// (fills the budget that FilterLayerTests relies on)
+[Collection("RasterBudget")]
 public sealed class SvgStyleAndFilterTests
 {
     private static readonly SKColor Green = new(0, 128, 0);
@@ -716,7 +718,7 @@ public sealed class SvgStyleAndFilterTests
     // The books of the budget cannot be seen from the outside, as they are not in the pixels.
     private static (long Used, long Limit) ReadRasterBudget()
     {
-        var budget = typeof(RenderedImage).Assembly.GetType("AngleSharp.Renderer.Skia.SvgRasterBudget")!;
+        var budget = typeof(RenderedImage).Assembly.GetType("AngleSharp.Renderer.Skia.RasterBudget")!;
         var used = (long)budget.GetProperty("UsedBytes", BindingFlags.Static | BindingFlags.Public)!.GetValue(null)!;
         var limit = (long)budget.GetField("LimitBytes", BindingFlags.Static | BindingFlags.Public)!.GetValue(null)!;
         return (used, limit);

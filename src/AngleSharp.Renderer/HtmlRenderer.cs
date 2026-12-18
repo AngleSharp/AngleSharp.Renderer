@@ -91,6 +91,9 @@ public sealed partial class HtmlRenderer
         /// <summary>The computed `::placeholder` styles of text fields (see ResolvePlaceholderTextStyle).</summary>
         public Dictionary<IElement, Dictionary<string, string>> PlaceholderStyles { get; } = new(ReferenceEqualityComparer.Instance);
 
+        /// <summary>The scopes each box opened for its effects, if it opened any (see OpenElementEffectScopes).</summary>
+        public Dictionary<IElement, ElementEffectScopes> EffectScopes { get; } = new(ReferenceEqualityComparer.Instance);
+
         /// <summary>What the pass took, see <see cref="RenderedFrame.Metrics"/>.</summary>
         public RenderMetricsRecorder Metrics { get; set; } = new();
 
@@ -345,6 +348,9 @@ public sealed partial class HtmlRenderer
 
         /// <summary>The entry of the flex or grid item whose layout starts next (see <see cref="RecordItemEntry"/>).</summary>
         public LayoutEntry? NextItem { get; set; }
+
+        /// <summary>The in-flow block laid out again on its own, which has an entry as it had one before (see <see cref="IsInFlowEntry"/>).</summary>
+        public IElement? InFlowRoot { get; set; }
 
         /// <summary>The elements in the order their metrics were recorded (see RecordStickyMetrics).</summary>
         public List<IElement> RecordOrder { get; } = [];
@@ -1522,7 +1528,7 @@ public sealed partial class HtmlRenderer
             var isPlain = !isFlexItem && !isAtomicInline && !mainAxisMarginsPlaced && contentOffsetY == 0f && s_columnBreakCapture.Value is null &&
                 float.IsNaN(forcedBorderBoxWidth) && float.IsNaN(forcedBorderBoxHeight);
             RecordLayoutEntry(capture, node, styleMap, containingX, containingY, containingWidth, cursorY, previousBlockMarginBottom, suppressNextBlockTopMargin, floats,
-                textIndentConsumed, inheritedTextStyle, context, maxY, isPlain,
+                textIndentConsumed, inheritedTextStyle, context, maxY, isPlain, isFlexItem,
                 containingHeight, positionedContainingX, positionedContainingY, positionedContainingWidth, positionedContainingHeight);
         }
 
@@ -2804,6 +2810,8 @@ public sealed partial class HtmlRenderer
             s_backgroundClipTexts = outerClipTexts;
         }
 
+        AnchorHiddenBox(boxPaintBuffer, decorationBuffer);
+
         // Per spec, overflow clips at the padding edge - content can extend into the padding but
         // not past it - so the clip rect is the padding box, not the border box. Border and outline
         // are unaffected because they were already appended above, outside this clip scope's push.
@@ -2914,6 +2922,18 @@ public sealed partial class HtmlRenderer
             ClipPath: clipPathShape is not null,
             Mask: maskLayers.Count > 0,
             BackdropFilter: backdropFunctions.Count > 0);
+
+        if (s_layoutPass.Value is { } pass)
+        {
+            if (scopes.CreatesStackingContext)
+            {
+                pass.EffectScopes[element] = scopes;
+            }
+            else
+            {
+                pass.EffectScopes.Remove(element);
+            }
+        }
 
         // A transform applies to the whole element - background, border, outline, and every
         // descendant all paint under it - so it is the outermost scope, wrapping even the
@@ -3848,6 +3868,7 @@ public sealed partial class HtmlRenderer
             paddingBottom);
 
         PaintBoxDecorations(decorationBuffer, context, styleMap, node, box, new RenderRect(borderBoxX, borderBoxY, borderBoxWidth, borderBoxHeight), new EdgeSizes(borderTop, borderRight, borderBottom, borderLeft), new EdgeSizes(paddingTop, paddingRight, paddingBottom, paddingLeft), fillsTransparentBackground: true);
+        AnchorHiddenBox(boxPaintBuffer, decorationBuffer);
 
         var clipsOverflow = ShouldClipOverflow(styleMap);
 
@@ -5007,6 +5028,7 @@ public sealed partial class HtmlRenderer
             paddingBottom);
 
         PaintBoxDecorations(decorationBuffer, context, styleMap, node, box, new RenderRect(borderBoxX, borderBoxY, borderBoxWidth, borderBoxHeight), new EdgeSizes(borderTop, borderRight, borderBottom, borderLeft), new EdgeSizes(paddingTop, paddingRight, paddingBottom, paddingLeft), fillsTransparentBackground: true);
+        AnchorHiddenBox(boxPaintBuffer, decorationBuffer);
 
         var clipsOverflow = ShouldClipOverflow(styleMap);
 
@@ -8614,6 +8636,12 @@ public sealed partial class HtmlRenderer
         {
         }
 
+        public StyleMap(StyleMap other)
+            : base(other, StringComparer.OrdinalIgnoreCase)
+        {
+            _rawLengths = other._rawLengths is { } rawLengths ? new(rawLengths, StringComparer.OrdinalIgnoreCase) : null;
+        }
+
         public void SetRawLength(string propertyName, CssLengthValue value) =>
             (_rawLengths ??= new Dictionary<string, CssLengthValue>(StringComparer.OrdinalIgnoreCase))[propertyName] = value;
 
@@ -8686,7 +8714,7 @@ public sealed partial class HtmlRenderer
     /// The style map of the computed style, without the transitions and animations running (see
     /// CreateStyleMap), which only reads the style and the DOM.
     /// </summary>
-    private static Dictionary<string, string> CreateComputedStyleMap(ICssStyleDeclaration style, IElement? element, LayoutContext? context)
+    private static StyleMap CreateComputedStyleMap(ICssStyleDeclaration style, IElement? element, LayoutContext? context)
     {
         var map = new StyleMap();
         var explicitDeclarations = context is not null ? GetExplicitDeclarations(context, element) : null;
@@ -13990,6 +14018,21 @@ public sealed partial class HtmlRenderer
 
         if (isAnchored)
         {
+            displayList.Add(new PaintAnchorEndCommand());
+        }
+    }
+
+    /// <summary>
+    /// Marks where a hidden box paints in a frame, as its decorations were painted nowhere: an
+    /// animation of its scopes (which are still those of what is visible in it) finds them by the
+    /// mark, and the box itself goes there once it is shown (e.g. faded in when scrolled to).
+    /// </summary>
+    private static void AnchorHiddenBox(DisplayList displayList, DisplayList decorations)
+    {
+        if (!ReferenceEquals(displayList, decorations) &&
+            decorations.Commands.OfType<PaintAnchorCommand>().FirstOrDefault() is { } anchor)
+        {
+            displayList.Add(anchor with { IsHidden = true });
             displayList.Add(new PaintAnchorEndCommand());
         }
     }

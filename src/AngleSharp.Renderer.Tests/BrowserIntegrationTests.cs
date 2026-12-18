@@ -519,6 +519,70 @@ public sealed class BrowserIntegrationTests
         Assert.Equal(SKColors.Red, PixelOf(harness.PrepareFrame().Rasterize(), 10, 10));
     }
 
+    [Theory]
+    // of a given size, as a block, inline, in a flex container, and out of the flow
+    [InlineData("<img id=image style='display: block; width: 40px; height: 20px'>", true)]
+    [InlineData("<p style='margin: 0'>Text <img id=image width=40 height=20> and more</p>", true)]
+    [InlineData("<div style='display: flex'><img id=image width=40 height=20><b>Beside</b></div>", true)]
+    [InlineData("<div style='position: absolute; right: 0; top: 50px'><img id=image></div>", true)]
+    [InlineData("<div style='height: 60px'><img id=image alt=Missing></div>", true)]
+    // which moves what is below of it
+    [InlineData("<img id=image style='display: block'>", false)]
+    [InlineData("<div><p>Text <img id=image> and more</p></div>", false)]
+    public async Task AnImageThatLoadedOnlyLaysOutItsBox(string html, bool isPatched)
+    {
+        foreach (var isFound in new[] { true, false })
+        {
+            var requester = new GatedPngRequester(isFound ? Png(SKColors.Red) : []);
+            var configuration = Configuration.Default
+                .WithCss()
+                .WithRendering()
+                .WithRenderDevice(CreateDevice())
+                .WithDefaultLoader(new LoaderOptions { IsResourceLoadingEnabled = true })
+                .With(requester);
+            var document = await LoadAsync($"<!doctype html><style>body {{ margin: 0; font: 16px sans-serif }}</style><p>Before</p>{html.Replace("<img", "<img src='http://localhost/red.png'")}<p id=after>After</p>", configuration);
+            var harness = document.Context.GetDomHarness();
+            var invalidated = 0;
+            harness.PaintInvalidated += (_, _) => Interlocked.Increment(ref invalidated);
+            harness.PrepareFrame();
+
+            requester.Gate.Set();
+            var watch = Stopwatch.StartNew();
+
+            while (Volatile.Read(ref invalidated) == 0 && watch.Elapsed < TimeSpan.FromSeconds(10))
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.True(invalidated > 0);
+            var patched = harness.UpdateFrame();
+
+            if (isPatched)
+            {
+                Assert.NotNull(patched);
+            }
+
+            var after = document.GetElementById("after")!.GetBoundingClientRect();
+            var rect = document.GetElementById("image")!.GetBoundingClientRect();
+            var actual = patched?.Rasterize().Data;
+            var expected = harness.PrepareFrame().Rasterize();
+
+            if (patched is not null)
+            {
+                Assert.Equal(expected.Data, actual);
+            }
+
+            Assert.Equal(document.GetElementById("after")!.GetBoundingClientRect().Y, after.Y, 3);
+            var expectedRect = document.GetElementById("image")!.GetBoundingClientRect();
+            Assert.Equal((expectedRect.X, expectedRect.Y, expectedRect.Width, expectedRect.Height), (rect.X, rect.Y, rect.Width, rect.Height));
+
+            if (isFound)
+            {
+                Assert.Equal(SKColors.Red, PixelOf(expected, (int)rect.X + 10, (int)rect.Y + 10));
+            }
+        }
+    }
+
     [Fact]
     public async Task ImageNotInTheDocumentLoadsOnceItHasASource()
     {

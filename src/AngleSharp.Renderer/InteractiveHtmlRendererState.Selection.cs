@@ -278,7 +278,7 @@ internal sealed partial class InteractiveHtmlRendererState
 
             if (frame.CanReposition || scrollTop == frame.ScrollTop)
             {
-                isCurrent = _pendingMutations.Count == 0 && ReferenceEquals(_metrics, _lastFrameLayout);
+                isCurrent = _pendingMutations.Count == 0 && !HasPendingReplacements && ReferenceEquals(_metrics, _lastFrameLayout);
 
                 if (isCurrent || isShownTextEnough)
                 {

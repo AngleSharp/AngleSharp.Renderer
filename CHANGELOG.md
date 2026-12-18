@@ -1,3 +1,16 @@
+# 0.13.2
+
+Released on TBD.
+
+- Improved the smoothing of enlarged raster images
+- Improved performance of animations: only the animated boxes are laid out again, if they stay the same from outside, and those whose `transform` or `opacity` changes are no longer styled anew in every frame
+- Improved performance of scrolling pages with sticky boxes, boxes shown by scripts and images loading late, which need no full layout anymore in many cases
+- Improved performance of painting blurs, drop shadows and filtered backdrops, which are kept while they stay the same
+- Improved performance of `getComputedStyle` for scripts on pages with many rules
+- Fixed the position of an absolutely positioned box without insets in an updated frame being off by the margin of the block before it
+- Fixed animations of boxes that are not rendered causing another full layout after a script read the geometry
+- Fixed a percentage `min-width` inside a table cell widening the table beyond its specified width (#73)
+
 # 0.13.1
 
 Released on Wednesday, December 16 2026.

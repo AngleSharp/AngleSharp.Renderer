@@ -237,6 +237,12 @@ internal sealed class CssTransitionTracker
         }
     }
 
+    /// <summary>
+    /// Gets if a transition of a custom property is running, i.e. if computed styles change as
+    /// time passes.
+    /// </summary>
+    public bool AnimatesCustomProperties => _activeRuns.Any(static run => !run.Value.IsEventOnly && IsCustomProperty(run.Key.Property));
+
     private static bool IsCustomProperty(string property) => property.StartsWith("--", StringComparison.Ordinal);
 
     private static ICssPropertyRegistration? GetRegistration(IElement element, string property) =>

@@ -30,6 +30,20 @@ Against `AngleSharp` 1.8.1, `AngleSharp.Css` 1.1.2 (both via `PackageReference`)
 
 ## History
 
+### 2026-12-18, animated and scrolled pages (kept filter layers, fewer full layouts)
+
+Apple M5 Pro, .NET 10, `AngleSharp` 1.11.0, `AngleSharp.Css` 1.6.0; an ad-hoc probe, not the benchmark above, which has no frames: a saved copy of a WordPress/Elementor landing page (Lottie, GSAP stacking cards, rotating glows of `blur(102px)`, a fixed header with `backdrop-filter`) with its scripts running, 1280x900, scrolled by 40px per frame. Time per frame until its pixels are there, including scripts:
+
+| Phase | Before p50 / p90 / p99 / max | After p50 / p90 / p99 / max |
+|---|---:|---:|
+| Not scrolled, animations only | 18 / 26 / 36 / 39 ms | 8 / 11 / 15 / 31 ms |
+| Scrolling down (335 frames) | 50 / 222 / 517 / 1025 ms | 30 / 56 / 154 / 249 ms |
+| Scrolling up | 45 / 174 / 489 / 1207 ms | 24 / 57 / 84 / 128 ms |
+
+Frames that needed a full layout: 61 -> 2 (over the whole run, with loading). Rasterizing: p50 11 -> 5 ms without scrolling, p90 128 -> 31 ms when scrolling. `UpdateFrame`: p50 6.6 -> 2.4 ms. One run each; p50 and p90 hardly differ between runs, the rare long frames do (three runs scrolling down: p99 154-228 ms, max 249-449 ms).
+
+What is left when scrolling: the scripts (p50 12 ms, most of it `getComputedStyle` in AngleSharp.Css: resolving the custom properties and comparing the rules on every call), blurs that change with the scroll position (8 ms each), and about 6 full layouts of 120 ms each for scripts reading geometry after changes that resize the boxes around them. Letting such a change escalate to 8 enclosing boxes instead of 3 saved none of them.
+
 - Interactivity on a large page (a saved copy of Wikipedia's "CSS" article, ~6,400 elements, 1280x900, Apple M5 Pro, .NET 10; ad-hoc probe, not the benchmark above): painting a frame 10-13 ms -> 1.5-2 ms (culling); hovering at the top 33 of 146 moves needed a full layout (~320 ms) -> none, median 0.4 ms; selecting 18 of 120 -> none; select all ~170 ms -> 7-14 ms; a full frame 290-440 ms -> 220-240 ms (grid items laid out once: 1,334 -> 922 trial layouts).
 
 ### 2026-12-16, PNG encoding (Up filter, zlib level 5, RGB when opaque)

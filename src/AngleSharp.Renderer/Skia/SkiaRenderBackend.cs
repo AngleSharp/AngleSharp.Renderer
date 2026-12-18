@@ -92,7 +92,7 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
         canvas.Clear(SKColors.Transparent);
 
         var state = new DrawState(surface);
-        DrawCommands(canvas, displayList.Commands, displayList.Fonts, state);
+        DrawCommands(canvas, displayList.Commands, 0, displayList.Commands.Count, displayList.Fonts, state);
     }
 
     /// <summary>
@@ -101,11 +101,12 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
     /// below the viewport (e.g. the glows of a long page) was blurred across all of it, in every
     /// frame. What is outside of the canvas, with all of its layer, is not drawn at all: most of a
     /// long page is, and setting up its text and images for Skia to find that out took several
-    /// times as long as drawing the part in view.
+    /// times as long as drawing the part in view. Neither is a layer that is fully transparent, and
+    /// one whose effect changes nothing needs no layer.
     /// </summary>
-    private static void DrawCommands(SKCanvas canvas, IReadOnlyList<RenderCommand> commands, FontFaceSet fonts, DrawState state)
+    private static void DrawCommands(SKCanvas canvas, IReadOnlyList<RenderCommand> commands, int start, int count, FontFaceSet fonts, DrawState state)
     {
-        for (var i = 0; i < commands.Count; i++)
+        for (var i = start; i < start + count; i++)
         {
             var command = commands[i];
 
@@ -113,13 +114,44 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
             {
                 var bounds = MeasureLayer(commands, i, out var end);
 
+                if (command is PushOpacityCommand opacity && ToAlpha(opacity) == 0)
+                {
+                    i = end;
+                    continue;
+                }
+
+                if (HasNoEffect(command) && !ReadsBackdrop(commands, i, end))
+                {
+                    canvas.Save();
+                    continue;
+                }
+
                 if (bounds is { } content)
                 {
+                    if (content.IsEmpty)
+                    {
+                        i = end;
+                        continue;
+                    }
+
                     var reach = Outset(content, command);
 
                     if (!canvas.TotalMatrix.MapRect(reach).IntersectsWith(canvas.DeviceClipBounds))
                     {
                         // nothing of it shows, its pop included
+                        i = end;
+                        continue;
+                    }
+
+                    if (command is PushOpacityCommand fade && FindOnlyDrawing(commands, i, end) is { } only)
+                    {
+                        canvas.Save();
+                        state.Faded = (only, ToAlpha(fade));
+                        continue;
+                    }
+
+                    if (command is PushFilterCommand filter && state.KeepsFilterLayers && TryDrawKeptFilterLayer(canvas, filter, commands, i, end, content, reach, fonts))
+                    {
                         i = end;
                         continue;
                     }
@@ -152,6 +184,61 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
         }
     }
 
+    // a transition or a script often leaves a filter at its neutral value, e.g. blur(0px)
+    private static bool HasNoEffect(RenderCommand command) => command switch
+    {
+        PushOpacityCommand opacity => ToAlpha(opacity) == byte.MaxValue,
+        PushFilterCommand filter => filter.Functions.All(static function => function.Kind switch
+        {
+            RenderFilterFunctionKind.Blur or RenderFilterFunctionKind.Grayscale or RenderFilterFunctionKind.Sepia or RenderFilterFunctionKind.Invert => function.Amount <= 0f,
+            RenderFilterFunctionKind.Brightness or RenderFilterFunctionKind.Contrast or RenderFilterFunctionKind.Saturate => function.Amount == 1f,
+            RenderFilterFunctionKind.HueRotate => function.Amount % 360f == 0f,
+            RenderFilterFunctionKind.Opacity => function.Amount >= 1f,
+            _ => false,
+        }),
+        _ => false,
+    };
+
+    // The image (or gradient) that is all a scope draws, if it does not draw anything else: faded on
+    // its own it looks the same as in a layer, which is as large as the box (e.g. the decoration
+    // behind a section) and costs several times as much. (A plain color is rounded differently.)
+    private static RenderCommand? FindOnlyDrawing(IReadOnlyList<RenderCommand> commands, int start, int end)
+    {
+        RenderCommand? only = null;
+
+        for (var i = start + 1; i < end; i++)
+        {
+            switch (commands[i])
+            {
+                case FillRectCommand { Paint: not RenderColorPaint } or DrawImageCommand when only is null:
+                    only = commands[i];
+                    break;
+                case PushTransformCommand or PopTransformCommand or PushClipCommand or PushClipShapeCommand or PopClipCommand or
+                    PushViewportAnchorCommand or PopViewportAnchorCommand or PaintAnchorCommand or PaintAnchorEndCommand or InlinePaintAnchorCommand or
+                    PushTextFragmentCommand or PopTextFragmentCommand:
+                    break;
+                default:
+                    return null;
+            }
+        }
+
+        return only;
+    }
+
+    // what is blended with what is behind it only sees the layer it is in
+    private static bool ReadsBackdrop(IReadOnlyList<RenderCommand> commands, int start, int end)
+    {
+        for (var i = start + 1; i < end; i++)
+        {
+            if (commands[i] is PushBlendModeCommand or DrawBackdropFilterCommand or DrawSubframeCommand)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static void PushLayer(SKCanvas canvas, RenderCommand command, SKRect bounds)
     {
         switch (command)
@@ -164,8 +251,7 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
             }
             case PushOpacityCommand opacity:
             {
-                var alpha = (byte)Math.Round(Math.Clamp(opacity.Alpha, 0f, 1f) * 255f);
-                using var paint = new SKPaint { Color = new SKColor(255, 255, 255, alpha) };
+                using var paint = new SKPaint { Color = new SKColor(255, 255, 255, ToAlpha(opacity)) };
                 canvas.SaveLayer(bounds, paint);
                 break;
             }
@@ -187,6 +273,8 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
     {
         var matrix = SKMatrix.Identity;
         var saved = new Stack<SKMatrix>();
+        SKRect? clip = null;
+        var clips = new Stack<SKRect?>();
         var bounds = SKRect.Empty;
         var isKnown = true;
 
@@ -210,10 +298,22 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
                 case PopTransformCommand:
                     matrix = saved.Count > 0 ? saved.Pop() : SKMatrix.Identity;
                     break;
-                case PushClipCommand or PushClipShapeCommand or PopClipCommand or PushMaskCommand or PopMaskCommand or
+                case PushClipCommand pushClip:
+                    Clip(ToSkRect(pushClip.Rect));
+                    break;
+                case PushClipShapeCommand { Shape: RenderClipInset inset }:
+                    Clip(ToSkRect(inset.Rect));
+                    break;
+                case PushClipShapeCommand:
+                    clips.Push(clip);
+                    break;
+                case PopClipCommand:
+                    clip = clips.Count > 0 ? clips.Pop() : null;
+                    break;
+                case PushMaskCommand or PopMaskCommand or
                     PushViewportAnchorCommand or PopViewportAnchorCommand or PaintAnchorCommand or PaintAnchorEndCommand or InlinePaintAnchorCommand or
                     PushTextFragmentCommand or PopTextFragmentCommand:
-                    // a clip only makes it smaller, a mask is drawn within what it masks
+                    // a mask is drawn within what it masks
                     break;
                 default:
                     Add(GetDrawnBounds(commands[i]));
@@ -224,15 +324,33 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
         end = commands.Count - 1;
         return null;
 
+        void Clip(SKRect rect)
+        {
+            clips.Push(clip);
+            var mapped = matrix.MapRect(rect);
+            clip = clip is { } outer ? SKRect.Intersect(outer, mapped) : mapped;
+        }
+
         void Add(SKRect? rect)
         {
-            if (rect is not { } value)
+            if (rect is null && clip is null)
             {
                 isKnown = false;
                 return;
             }
 
-            var mapped = matrix.MapRect(value);
+            // a clip only leaves what is in it (the empty rectangle, if nothing)
+            var mapped = rect is { } value ? matrix.MapRect(value) : clip!.Value;
+
+            if (clip is { } visible)
+            {
+                mapped = SKRect.Intersect(mapped, visible);
+            }
+
+            if (mapped.IsEmpty)
+            {
+                return;
+            }
 
             if (bounds.IsEmpty)
             {
@@ -391,7 +509,7 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
                 canvas.Translate(drawSubframe.Viewport.X, drawSubframe.Viewport.Y);
 
                 var nestedList = HtmlRenderer.PaintMediaTimelines(subframe.DisplayList);
-                DrawCommands(canvas, nestedList.Commands, nestedList.Fonts, state);
+                DrawCommands(canvas, nestedList.Commands, 0, nestedList.Commands.Count, nestedList.Fonts, state);
 
                 canvas.Restore();
                 break;
@@ -405,7 +523,7 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
                 ApplyMask(canvas, state.Masks.Pop(), fonts);
                 break;
             case FillRectCommand fill:
-                DrawFillRect(canvas, fill);
+                DrawFillRect(canvas, fill, state.TakeAlpha(fill));
                 break;
             case StrokeRoundedRectCommand strokeRoundedRect:
                 DrawStrokeRoundedRect(canvas, strokeRoundedRect);
@@ -417,7 +535,7 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
                 DrawBoxShadow(canvas, boxShadow);
                 break;
             case DrawImageCommand image:
-                DrawImage(canvas, image);
+                DrawImage(canvas, image, state.TakeAlpha(image));
                 break;
             case DrawTextCommand text:
                 DrawText(canvas, text, fonts);
@@ -476,10 +594,11 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
 
     private static void PushOpacity(SKCanvas canvas, PushOpacityCommand command)
     {
-        var alpha = (byte)Math.Round(Math.Clamp(command.Alpha, 0f, 1f) * 255f);
-        using var paint = new SKPaint { Color = new SKColor(255, 255, 255, alpha) };
+        using var paint = new SKPaint { Color = new SKColor(255, 255, 255, ToAlpha(command)) };
         canvas.SaveLayer(paint);
     }
+
+    private static byte ToAlpha(PushOpacityCommand command) => (byte)Math.Round(Math.Clamp(command.Alpha, 0f, 1f) * 255f);
 
     private static void PushBlendMode(SKCanvas canvas, PushBlendModeCommand command)
     {
@@ -837,14 +956,19 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
     private static SKRect OffsetRect(SKRect rect, float dx, float dy) =>
         new(rect.Left + dx, rect.Top + dy, rect.Right + dx, rect.Bottom + dy);
 
-    private static void DrawFillRect(SKCanvas canvas, FillRectCommand command)
+    private static void DrawFillRect(SKCanvas canvas, FillRectCommand command, byte alpha)
     {
         if (command.Rect.IsEmpty)
         {
             return;
         }
 
-        using var paint = CreateFillPaint(command.Paint, command.PaintArea ?? command.Rect);
+        using var paint = CreateFillPaint(command.Paint, command.PaintArea ?? command.Rect, canvas.TotalMatrix, crispRasterBackground: true);
+
+        if (alpha != byte.MaxValue)
+        {
+            paint.Color = paint.Color.WithAlpha((byte)Math.Round(paint.Color.Alpha * alpha / 255f));
+        }
 
         var rect = new SKRect(
             command.Rect.X,
@@ -924,7 +1048,7 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
         new SKPoint(radii.BottomLeftX, radii.BottomLeftY),
     ];
 
-    private static SKPaint CreateFillPaint(RenderPaint paint, RenderRect rect)
+    private static SKPaint CreateFillPaint(RenderPaint paint, RenderRect rect, SKMatrix matrix, bool crispRasterBackground)
     {
         return paint switch
         {
@@ -934,12 +1058,12 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
                 IsAntialias = true,
                 Style = SKPaintStyle.Fill,
             },
-            RenderGradientPaint { Tile: { } tile } gradientPaint => CreateTiledPaint(gradientPaint, rect, tile.Size, tile.PositionX, tile.PositionY, tile.RepeatX, tile.RepeatY),
+            RenderGradientPaint { Tile: { } tile } gradientPaint => CreateTiledPaint(gradientPaint, rect, tile.Size, tile.PositionX, tile.PositionY, tile.RepeatX, tile.RepeatY, matrix, crispRasterBackground),
             RenderGradientPaint gradientPaint => CreateGradientPaint(gradientPaint.Gradient, rect),
             RenderImagePaint imagePaint when imagePaint.EffectiveRepeatX is RenderBackgroundRepeat.Space or RenderBackgroundRepeat.Round ||
                                              imagePaint.EffectiveRepeatY is RenderBackgroundRepeat.Space or RenderBackgroundRepeat.Round =>
-                CreateTiledPaint(imagePaint, rect, imagePaint.Size, imagePaint.PositionX, imagePaint.PositionY, imagePaint.EffectiveRepeatX, imagePaint.EffectiveRepeatY),
-            RenderImagePaint imagePaint => CreateImagePaint(imagePaint, rect),
+                CreateTiledPaint(imagePaint, rect, imagePaint.Size, imagePaint.PositionX, imagePaint.PositionY, imagePaint.EffectiveRepeatX, imagePaint.EffectiveRepeatY, matrix, crispRasterBackground),
+            RenderImagePaint imagePaint => CreateImagePaint(imagePaint, rect, matrix, crispRasterBackground),
             _ => throw new NotSupportedException($"Unsupported paint type: {paint.GetType().Name}"),
         };
     }
@@ -954,7 +1078,7 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
     /// (the same "local space maps directly into world space" behavior already verified for the
     /// gradient shaders above).
     /// </summary>
-    private static SKPaint CreateImagePaint(RenderImagePaint imagePaint, RenderRect rect)
+    private static SKPaint CreateImagePaint(RenderImagePaint imagePaint, RenderRect rect, SKMatrix matrix, bool crispRasterBackground)
     {
         var paint = new SKPaint
         {
@@ -997,7 +1121,11 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
             return paint;
         }
 
-        paint.Shader = SKShader.CreateImage(image, tileX, tileY, new SKSamplingOptions(SKFilterMode.Nearest), CreateTileMatrix(image!.Width, image.Height));
+        var bitmap = image!;
+        var sampling = crispRasterBackground
+            ? GetBackgroundImageSamplingOptions(bitmap, new SKRect(0f, 0f, drawWidth, drawHeight), matrix)
+            : GetImageSamplingOptions(bitmap, new SKRect(0f, 0f, drawWidth, drawHeight), matrix);
+        paint.Shader = SKShader.CreateImage(bitmap, tileX, tileY, sampling, CreateTileMatrix(bitmap.Width, bitmap.Height));
         return paint;
 
         SKMatrix CreateTileMatrix(float width, float height) => new(
@@ -1349,7 +1477,7 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
         return SKShader.CreateSweepGradient(new SKPoint(centerX, centerY), colors, positions, tileMode, 0f, endAngle, rotation);
     }
 
-    private static void DrawImage(SKCanvas canvas, DrawImageCommand command)
+    private static void DrawImage(SKCanvas canvas, DrawImageCommand command, byte alpha)
     {
         if (command.Rect.IsEmpty)
         {
@@ -1364,7 +1492,7 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
 
         if (command.Image.VectorImage is { } vectorImage)
         {
-            vectorImage.Draw(canvas, rect);
+            vectorImage.Draw(canvas, rect, alpha);
             return;
         }
 
@@ -1376,7 +1504,7 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
                 // a new snapshot each frame (e.g. of a game): mipmaps would be built again for each
                 // one, and anti-aliased edges at a fractional position take Skia ten times as long
                 var matrix = canvas.TotalMatrix;
-                using var bitmapPaint = new SKPaint { IsAntialias = matrix.SkewX != 0f || matrix.SkewY != 0f };
+                using var bitmapPaint = new SKPaint { IsAntialias = matrix.SkewX != 0f || matrix.SkewY != 0f, Color = SKColors.Black.WithAlpha(alpha) };
                 canvas.DrawImage(bitmap, rect, new SKSamplingOptions(SKFilterMode.Linear), bitmapPaint);
             }
 
@@ -1392,12 +1520,12 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
         if (GetScaledDown(image, rect, canvas.TotalMatrix) is { } scaled)
         {
             // drawn about as large as it is now
-            using var scaledPaint = new SKPaint { IsAntialias = true };
+            using var scaledPaint = new SKPaint { IsAntialias = true, Color = SKColors.Black.WithAlpha(alpha) };
             canvas.DrawImage(scaled, rect, new SKSamplingOptions(SKFilterMode.Linear), scaledPaint);
             return;
         }
 
-        using var paint = new SKPaint { IsAntialias = true };
+        using var paint = new SKPaint { IsAntialias = true, Color = SKColors.Black.WithAlpha(alpha) };
         canvas.DrawImage(image, rect, GetImageSamplingOptions(image, rect, canvas.TotalMatrix), paint);
     }
 
@@ -1496,7 +1624,25 @@ public sealed partial class SkiaRenderBackend : IPixelRenderBackend, ITextMeasur
         var isSmaller = deviceWidth < image.Width || deviceHeight < image.Height;
         return isSmaller
             ? new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Nearest)
-            : new SKSamplingOptions(SKFilterMode.Nearest);
+            : new SKSamplingOptions(SKCubicResampler.Mitchell);
+    }
+
+    private static SKSamplingOptions GetBackgroundImageSamplingOptions(SKImage image, SKRect destination, SKMatrix matrix)
+    {
+        var scaleX = Math.Sqrt((matrix.ScaleX * matrix.ScaleX) + (matrix.SkewY * matrix.SkewY));
+        var scaleY = Math.Sqrt((matrix.ScaleY * matrix.ScaleY) + (matrix.SkewX * matrix.SkewX));
+        var sourceScaleX = destination.Width * scaleX / image.Width;
+        var sourceScaleY = destination.Height * scaleY / image.Height;
+
+        if (IsIntegerMagnification(sourceScaleX) && IsIntegerMagnification(sourceScaleY))
+        {
+            return new SKSamplingOptions(SKFilterMode.Nearest);
+        }
+
+        return GetImageSamplingOptions(image, destination, matrix);
+
+        static bool IsIntegerMagnification(double scale) =>
+            scale >= 1d && Math.Abs(scale - Math.Round(scale)) < 0.001d;
     }
 
     private const int MaxCachedTextPaints = 256;

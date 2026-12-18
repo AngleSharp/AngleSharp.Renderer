@@ -192,8 +192,9 @@ video of an animation) instead of only ever the resting/end states.
 An interactive host gets the frames of animations cheaply from `UpdateFrame()` after `AdvanceTime`:
 when the animations and transitions only change the `transform`, `opacity` or `filter` of boxes (or
 what boxes paint of their own, e.g. a background color), the last frame is painted with the new
-values without a layout. Otherwise `UpdateFrame()` returns null, and `PrepareFrame()` lays out the
-document:
+values without a layout. A box animated otherwise (e.g. its `width`) is laid out again on its own, if
+the boxes around it stay where they are. Otherwise `UpdateFrame()` returns null, and `PrepareFrame()`
+lays out the document:
 
 ```cs
 harness.AdvanceTime(TimeSpan.FromMilliseconds(16));

@@ -561,7 +561,8 @@ internal sealed record PopTextFragmentCommand : RenderCommand;
 /// <param name="Padding">The paddings, like <paramref name="Border"/>.</param>
 /// <param name="FillsTransparentBackground">If a transparent background still fills the box.</param>
 /// <param name="Key">What identifies the box from layout to layout: the element, or its host and name for a pseudo-element (which is created anew).</param>
-internal sealed record PaintAnchorCommand(AngleSharp.Dom.IElement Element, object Key, RenderRect BorderBox, RenderRect Border, RenderRect Padding, bool FillsTransparentBackground) : RenderCommand;
+/// <param name="IsHidden">If the box is hidden (<c>visibility</c>), i.e. has no decorations whatever its style.</param>
+internal sealed record PaintAnchorCommand(AngleSharp.Dom.IElement Element, object Key, RenderRect BorderBox, RenderRect Border, RenderRect Padding, bool FillsTransparentBackground, bool IsHidden = false) : RenderCommand;
 
 /// <summary>
 /// Ends the decorations of a box (see <see cref="PaintAnchorCommand"/>).
