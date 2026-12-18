@@ -1,6 +1,6 @@
 # 0.13.2
 
-Released on TBD.
+Released on Friday, December 18 2026.
 
 - Improved the smoothing of enlarged raster images
 - Improved performance of animations: only the animated boxes are laid out again, if they stay the same from outside, and those whose `transform` or `opacity` changes are no longer styled anew in every frame
