@@ -1,7 +1,9 @@
 <Project>
   <PropertyGroup>
-    <Description>Adds rendering functionality to the core AngleSharp library.</Description>
     <Product>AngleSharp.Renderer</Product>
+    <Description>Adds rendering functionality to the core AngleSharp library.</Description>
+    <Authors>AngleSharp</Authors>
+    <Copyright>Copyright 2013-2027, AngleSharp.</Copyright>
     <Version>0.13.1</Version>
     <Nullable>enable</Nullable>
     <LangVersion>latest</LangVersion>
